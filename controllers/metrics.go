@@ -205,15 +205,14 @@ func init() {
 func programDuration(elapsed time.Duration, clusterNamespace, clusterName, featureID string,
 	clusterType libsveltosv1beta1.ClusterType, logger logr.Logger) {
 
-	reconcileDurationHistogram.With(prometheus.Labels{
-		metricClusterTypeLabel:      string(clusterType),
-		metricClusterNamespaceLabel: clusterNamespace,
-		metricClusterNameLabel:      clusterName,
-		metricFeatureLabel:          featureID,
-	}).Observe(elapsed.Seconds())
+	reconcileDurationHistogram.WithLabelValues(
+		string(clusterType), clusterNamespace, clusterName, featureID,
+	).Observe(elapsed.Seconds())
 
-	logger.V(logs.LogVerbose).Info(fmt.Sprintf("recorded duration for %s/%s %s: %s",
-		clusterNamespace, clusterName, featureID, elapsed))
+	if logger.V(logs.LogVerbose).Enabled() {
+		logger.V(logs.LogVerbose).Info(fmt.Sprintf("recorded duration for %s/%s %s: %s",
+			clusterNamespace, clusterName, featureID, elapsed))
+	}
 }
 
 func programDeployMetrics(elapsed time.Duration, clusterNamespace, clusterName, featureID string,
@@ -224,15 +223,14 @@ func programDeployMetrics(elapsed time.Duration, clusterNamespace, clusterName, 
 }
 
 func trackReconciliation(clusterNamespace, clusterName, featureID string, clusterType libsveltosv1beta1.ClusterType, logger logr.Logger) {
-	reconciliationCounter.With(prometheus.Labels{
-		metricClusterTypeLabel:      string(clusterType),
-		metricClusterNamespaceLabel: clusterNamespace,
-		metricClusterNameLabel:      clusterName,
-		metricFeatureLabel:          featureID,
-	}).Inc()
+	reconciliationCounter.WithLabelValues(
+		string(clusterType), clusterNamespace, clusterName, featureID,
+	).Inc()
 
-	logger.V(logs.LogVerbose).Info(fmt.Sprintf("Tracking reconciliation for %s %s/%s %s",
-		clusterType, clusterNamespace, clusterName, featureID))
+	if logger.V(logs.LogVerbose).Enabled() {
+		logger.V(logs.LogVerbose).Info(fmt.Sprintf("Tracking reconciliation for %s %s/%s %s",
+			clusterType, clusterNamespace, clusterName, featureID))
+	}
 }
 
 // getProfileLabels resolves the ClusterProfile/Profile owning clusterSummary into the three profile
@@ -265,61 +263,52 @@ func trackReconcileOutcome(clusterNamespace, clusterName, featureID string, clus
 		status = statusSuccess
 	}
 
-	reconcileOutcomeCounter.With(prometheus.Labels{
-		metricClusterTypeLabel:      string(clusterType),
-		metricClusterNamespaceLabel: clusterNamespace,
-		metricClusterNameLabel:      clusterName,
-		metricFeatureLabel:          featureID,
-		metricStatusLabel:           status,
-		metricProfileKindLabel:      profileKind,
-		metricProfileNamespaceLabel: profileNamespace,
-		metricProfileNameLabel:      profileName,
-	}).Inc()
+	reconcileOutcomeCounter.WithLabelValues(
+		string(clusterType), clusterNamespace, clusterName, featureID,
+		status, profileKind, profileNamespace, profileName,
+	).Inc()
 
-	logger.V(logs.LogVerbose).Info(fmt.Sprintf("Tracking reconcile outcome for %s %s/%s %s: %s",
-		clusterType, clusterNamespace, clusterName, featureID, status))
+	if logger.V(logs.LogVerbose).Enabled() {
+		logger.V(logs.LogVerbose).Info(fmt.Sprintf("Tracking reconcile outcome for %s %s/%s %s: %s",
+			clusterType, clusterNamespace, clusterName, featureID, status))
+	}
 }
 
 func trackDrifts(clusterNamespace, clusterName, featureID, clusterType, profileKind, profileNamespace, profileName string,
 	logger logr.Logger) {
 
-	driftCounter.With(prometheus.Labels{
-		metricClusterTypeLabel:      clusterType,
-		metricClusterNamespaceLabel: clusterNamespace,
-		metricClusterNameLabel:      clusterName,
-		metricFeatureLabel:          featureID,
-		metricProfileKindLabel:      profileKind,
-		metricProfileNamespaceLabel: profileNamespace,
-		metricProfileNameLabel:      profileName,
-	}).Inc()
+	driftCounter.WithLabelValues(
+		clusterType, clusterNamespace, clusterName, featureID,
+		profileKind, profileNamespace, profileName,
+	).Inc()
 
-	logger.V(logs.LogVerbose).Info(fmt.Sprintf("Tracking drifts for %s %s/%s %s",
-		clusterType, clusterNamespace, clusterName, featureID))
+	if logger.V(logs.LogVerbose).Enabled() {
+		logger.V(logs.LogVerbose).Info(fmt.Sprintf("Tracking drifts for %s %s/%s %s",
+			clusterType, clusterNamespace, clusterName, featureID))
+	}
 }
 
 // trackMatchingClusters records how many clusters currently match a ClusterProfile/Profile's selector.
 func trackMatchingClusters(profileKind, profileNamespace, profileName string, count int, logger logr.Logger) {
-	matchingClustersGauge.With(prometheus.Labels{
-		metricProfileKindLabel:      profileKind,
-		metricProfileNamespaceLabel: profileNamespace,
-		metricProfileNameLabel:      profileName,
-	}).Set(float64(count))
+	matchingClustersGauge.WithLabelValues(
+		profileKind, profileNamespace, profileName,
+	).Set(float64(count))
 
-	logger.V(logs.LogVerbose).Info(fmt.Sprintf("Tracking matching clusters for %s %s/%s: %d",
-		profileKind, profileNamespace, profileName, count))
+	if logger.V(logs.LogVerbose).Enabled() {
+		logger.V(logs.LogVerbose).Info(fmt.Sprintf("Tracking matching clusters for %s %s/%s: %d",
+			profileKind, profileNamespace, profileName, count))
+	}
 }
 
 // clearProfileMetrics removes the series recorded for a ClusterProfile/Profile, in matchingClustersGauge.
 // Call it once the ClusterProfile/Profile is gone, so the gauge does not keep reporting its last count.
 func clearProfileMetrics(profileKind, profileNamespace, profileName string, logger logr.Logger) {
-	matchingClustersGauge.Delete(prometheus.Labels{
-		metricProfileKindLabel:      profileKind,
-		metricProfileNamespaceLabel: profileNamespace,
-		metricProfileNameLabel:      profileName,
-	})
+	matchingClustersGauge.DeleteLabelValues(profileKind, profileNamespace, profileName)
 
-	logger.V(logs.LogVerbose).Info(fmt.Sprintf("Cleared matching clusters for %s %s/%s",
-		profileKind, profileNamespace, profileName))
+	if logger.V(logs.LogVerbose).Enabled() {
+		logger.V(logs.LogVerbose).Info(fmt.Sprintf("Cleared matching clusters for %s %s/%s",
+			profileKind, profileNamespace, profileName))
+	}
 }
 
 // trackConsecutiveFailures records the current consecutive-failure streak for a feature on a cluster,
@@ -328,18 +317,15 @@ func clearProfileMetrics(profileKind, profileNamespace, profileName string, logg
 func trackConsecutiveFailures(clusterNamespace, clusterName, featureID string, clusterType libsveltosv1beta1.ClusterType,
 	consecutiveFailures uint, profileKind, profileNamespace, profileName string, logger logr.Logger) {
 
-	reconcileConsecutiveFailuresGauge.With(prometheus.Labels{
-		metricClusterTypeLabel:      string(clusterType),
-		metricClusterNamespaceLabel: clusterNamespace,
-		metricClusterNameLabel:      clusterName,
-		metricFeatureLabel:          featureID,
-		metricProfileKindLabel:      profileKind,
-		metricProfileNamespaceLabel: profileNamespace,
-		metricProfileNameLabel:      profileName,
-	}).Set(float64(consecutiveFailures))
+	reconcileConsecutiveFailuresGauge.WithLabelValues(
+		string(clusterType), clusterNamespace, clusterName, featureID,
+		profileKind, profileNamespace, profileName,
+	).Set(float64(consecutiveFailures))
 
-	logger.V(logs.LogVerbose).Info(fmt.Sprintf("Tracking consecutive failures for %s %s/%s %s: %d",
-		clusterType, clusterNamespace, clusterName, featureID, consecutiveFailures))
+	if logger.V(logs.LogVerbose).Enabled() {
+		logger.V(logs.LogVerbose).Info(fmt.Sprintf("Tracking consecutive failures for %s %s/%s %s: %d",
+			clusterType, clusterNamespace, clusterName, featureID, consecutiveFailures))
+	}
 }
 
 // trackOutdatedHelmChart records that a ClusterSummary's managed HelmChart release currently
@@ -350,20 +336,16 @@ func trackConsecutiveFailures(clusterNamespace, clusterName, featureID string, c
 func trackOutdatedHelmChart(profileKind, profileNamespace, profileName, clusterType, clusterNamespace, clusterName,
 	chartName, releaseNamespace, releaseName string, logger logr.Logger) {
 
-	outdatedHelmChartGauge.With(prometheus.Labels{
-		metricProfileKindLabel:      profileKind,
-		metricProfileNamespaceLabel: profileNamespace,
-		metricProfileNameLabel:      profileName,
-		metricClusterTypeLabel:      clusterType,
-		metricClusterNamespaceLabel: clusterNamespace,
-		metricClusterNameLabel:      clusterName,
-		metricChartNameLabel:        chartName,
-		metricReleaseNamespaceLabel: releaseNamespace,
-		metricReleaseNameLabel:      releaseName,
-	}).Set(1)
+	outdatedHelmChartGauge.WithLabelValues(
+		profileKind, profileNamespace, profileName,
+		clusterType, clusterNamespace, clusterName,
+		chartName, releaseNamespace, releaseName,
+	).Set(1)
 
-	logger.V(logs.LogVerbose).Info(fmt.Sprintf("tracking outdated helm chart %s (release %s/%s)",
-		chartName, releaseNamespace, releaseName))
+	if logger.V(logs.LogVerbose).Enabled() {
+		logger.V(logs.LogVerbose).Info(fmt.Sprintf("tracking outdated helm chart %s (release %s/%s)",
+			chartName, releaseNamespace, releaseName))
+	}
 }
 
 // clearOutdatedHelmChart removes the gauge series for a chart confirmed, this pass, to no
@@ -372,17 +354,11 @@ func trackOutdatedHelmChart(profileKind, profileNamespace, profileName, clusterT
 func clearOutdatedHelmChart(profileKind, profileNamespace, profileName, clusterType, clusterNamespace, clusterName,
 	chartName, releaseNamespace, releaseName string) {
 
-	outdatedHelmChartGauge.Delete(prometheus.Labels{
-		metricProfileKindLabel:      profileKind,
-		metricProfileNamespaceLabel: profileNamespace,
-		metricProfileNameLabel:      profileName,
-		metricClusterTypeLabel:      clusterType,
-		metricClusterNamespaceLabel: clusterNamespace,
-		metricClusterNameLabel:      clusterName,
-		metricChartNameLabel:        chartName,
-		metricReleaseNamespaceLabel: releaseNamespace,
-		metricReleaseNameLabel:      releaseName,
-	})
+	outdatedHelmChartGauge.DeleteLabelValues(
+		profileKind, profileNamespace, profileName,
+		clusterType, clusterNamespace, clusterName,
+		chartName, releaseNamespace, releaseName,
+	)
 }
 
 // trackHelmChartCheckCompleted records that a checkOutdatedHelmCharts pass just finished,
@@ -404,18 +380,15 @@ func recordHelmChartCheckFailure() {
 func trackLastSuccess(clusterNamespace, clusterName, featureID string, clusterType libsveltosv1beta1.ClusterType,
 	timestamp time.Time, profileKind, profileNamespace, profileName string, logger logr.Logger) {
 
-	reconcileLastSuccessTimestampGauge.With(prometheus.Labels{
-		metricClusterTypeLabel:      string(clusterType),
-		metricClusterNamespaceLabel: clusterNamespace,
-		metricClusterNameLabel:      clusterName,
-		metricFeatureLabel:          featureID,
-		metricProfileKindLabel:      profileKind,
-		metricProfileNamespaceLabel: profileNamespace,
-		metricProfileNameLabel:      profileName,
-	}).Set(float64(timestamp.Unix()))
+	reconcileLastSuccessTimestampGauge.WithLabelValues(
+		string(clusterType), clusterNamespace, clusterName, featureID,
+		profileKind, profileNamespace, profileName,
+	).Set(float64(timestamp.Unix()))
 
-	logger.V(logs.LogVerbose).Info(fmt.Sprintf("Tracking last success for %s %s/%s %s: %s",
-		clusterType, clusterNamespace, clusterName, featureID, timestamp))
+	if logger.V(logs.LogVerbose).Enabled() {
+		logger.V(logs.LogVerbose).Info(fmt.Sprintf("Tracking last success for %s %s/%s %s: %s",
+			clusterType, clusterNamespace, clusterName, featureID, timestamp))
+	}
 }
 
 // clearClusterSummaryMetrics removes the series of reconcileOutcomeCounter, driftCounter,
@@ -425,31 +398,23 @@ func trackLastSuccess(clusterNamespace, clusterName, featureID string, clusterTy
 // shared by every ClusterSummary of the cluster, so clearClusterMetrics removes them once the last one is gone.
 func clearClusterSummaryMetrics(clusterSummary *configv1beta1.ClusterSummary, logger logr.Logger) {
 	profileKind, profileNamespace, profileName := getProfileLabels(clusterSummary, logger)
+	clusterType := string(clusterSummary.Spec.ClusterType)
+	clusterNS := clusterSummary.Spec.ClusterNamespace
+	clusterName := clusterSummary.Spec.ClusterName
 
 	for _, featureID := range featureIDs {
-		labels := prometheus.Labels{
-			metricClusterTypeLabel:      string(clusterSummary.Spec.ClusterType),
-			metricClusterNamespaceLabel: clusterSummary.Spec.ClusterNamespace,
-			metricClusterNameLabel:      clusterSummary.Spec.ClusterName,
-			metricFeatureLabel:          string(featureID),
-			metricProfileKindLabel:      profileKind,
-			metricProfileNamespaceLabel: profileNamespace,
-			metricProfileNameLabel:      profileName,
-		}
-
-		driftCounter.Delete(labels)
-		reconcileConsecutiveFailuresGauge.Delete(labels)
-		reconcileLastSuccessTimestampGauge.Delete(labels)
-
-		// reconcileOutcomeCounter also has the outcome label.
-		for _, status := range []string{statusSuccess, statusFailure} {
-			labels[metricStatusLabel] = status
-			reconcileOutcomeCounter.Delete(labels)
-		}
+		fid := string(featureID)
+		driftCounter.DeleteLabelValues(clusterType, clusterNS, clusterName, fid, profileKind, profileNamespace, profileName)
+		reconcileConsecutiveFailuresGauge.DeleteLabelValues(clusterType, clusterNS, clusterName, fid, profileKind, profileNamespace, profileName)
+		reconcileLastSuccessTimestampGauge.DeleteLabelValues(clusterType, clusterNS, clusterName, fid, profileKind, profileNamespace, profileName)
+		reconcileOutcomeCounter.DeleteLabelValues(clusterType, clusterNS, clusterName, fid, statusSuccess, profileKind, profileNamespace, profileName)
+		reconcileOutcomeCounter.DeleteLabelValues(clusterType, clusterNS, clusterName, fid, statusFailure, profileKind, profileNamespace, profileName)
 	}
 
-	logger.V(logs.LogVerbose).Info(fmt.Sprintf("Cleared metric series for %s %s/%s",
-		clusterSummary.Spec.ClusterType, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName))
+	if logger.V(logs.LogVerbose).Enabled() {
+		logger.V(logs.LogVerbose).Info(fmt.Sprintf("Cleared metric series for %s %s/%s",
+			clusterSummary.Spec.ClusterType, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName))
+	}
 }
 
 // clearClusterMetrics removes the series of reconcileDurationHistogram and reconciliationCounter recorded for a
@@ -458,18 +423,15 @@ func clearClusterSummaryMetrics(clusterSummary *configv1beta1.ClusterSummary, lo
 func clearClusterMetrics(clusterNamespace, clusterName string, clusterType libsveltosv1beta1.ClusterType,
 	logger logr.Logger) {
 
+	ct := string(clusterType)
 	for _, featureID := range featureIDs {
-		labels := prometheus.Labels{
-			metricClusterTypeLabel:      string(clusterType),
-			metricClusterNamespaceLabel: clusterNamespace,
-			metricClusterNameLabel:      clusterName,
-			metricFeatureLabel:          string(featureID),
-		}
-
-		reconcileDurationHistogram.Delete(labels)
-		reconciliationCounter.Delete(labels)
+		fid := string(featureID)
+		reconcileDurationHistogram.DeleteLabelValues(ct, clusterNamespace, clusterName, fid)
+		reconciliationCounter.DeleteLabelValues(ct, clusterNamespace, clusterName, fid)
 	}
 
-	logger.V(logs.LogVerbose).Info(fmt.Sprintf("Cleared cluster metric series for %s %s/%s",
-		clusterType, clusterNamespace, clusterName))
+	if logger.V(logs.LogVerbose).Enabled() {
+		logger.V(logs.LogVerbose).Info(fmt.Sprintf("Cleared cluster metric series for %s %s/%s",
+			clusterType, clusterNamespace, clusterName))
+	}
 }

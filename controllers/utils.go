@@ -19,6 +19,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,6 +49,7 @@ import (
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	libsveltosset "github.com/projectsveltos/libsveltos/lib/set"
 	"github.com/projectsveltos/libsveltos/lib/sveltos_upgrade"
+	libsveltostemplate "github.com/projectsveltos/libsveltos/lib/template"
 )
 
 //+kubebuilder:rbac:groups=extension.projectsveltos.io,resources=yttsources,verbs=get;list;watch
@@ -266,9 +268,16 @@ func isNamespaced(ctx context.Context, r *unstructured.Unstructured, clusterName
 			return mapping.Scope.Name() == meta.RESTScopeNameNamespace, nil
 		}
 
-		// If we still get a "NoMatch" error, wait for API server aggregation
+		// If we still get a "NoMatch" error, wait briefly for API server aggregation (respecting ctx)
 		if meta.IsNoMatchError(err) {
-			time.Sleep(time.Duration(i+1) * time.Second)
+			delay := time.Duration(i+1) * 200 * time.Millisecond
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return false, ctx.Err()
+			case <-timer.C:
+			}
 			continue
 		}
 
@@ -314,16 +323,65 @@ func getSecretHash(secret *corev1.Secret) string {
 	return config
 }
 
-// getDataSectionHash sorts map and return the hash
+// getDataSectionHash sorts map keys and produces the exact same canonical representation
+// as render.AsCode(data[k]) concatenated in sorted key order (preserving backward-compatible
+// configuration hashes across Sveltos upgrades) while avoiding reflection and O(N^2) string
+// concatenation for the common map[string]string case.
 func getDataSectionHash[T any](data map[string]T) string {
+	if len(data) == 0 {
+		return ""
+	}
 	sortedKey := getSortedKeys(data)
 
-	var config string
-	for i := range sortedKey {
-		config += render.AsCode(data[sortedKey[i]])
+	// Fast path for map[string]string (ConfigMap.Data, Annotations, Labels, Secret.StringData):
+	// render.AsCode(s) formats a string identically to strconv.Quote(s).
+	if strMap, ok := any(data).(map[string]string); ok {
+		totalLen := 0
+		for i := range sortedKey {
+			totalLen += len(strMap[sortedKey[i]]) + 4
+		}
+		buf := make([]byte, 0, totalLen)
+		for i := range sortedKey {
+			buf = strconv.AppendQuote(buf, strMap[sortedKey[i]])
+		}
+		return string(buf)
 	}
 
-	return config
+	var b strings.Builder
+	for i := range sortedKey {
+		b.WriteString(render.AsCode(data[sortedKey[i]]))
+	}
+	return b.String()
+}
+
+// fastGetReferenceResourceNamespace resolves a referenced resource namespace,
+// short-circuiting static strings without fetching the Cluster object or invoking
+// html/template when no "{{" delimiter is present.
+func fastGetReferenceResourceNamespace(ctx context.Context, c client.Client,
+	clusterNamespace, clusterName, referencedResourceNamespace string,
+	clusterType libsveltosv1beta1.ClusterType) (string, error) {
+
+	if referencedResourceNamespace == "" {
+		return clusterNamespace, nil
+	}
+	if !strings.Contains(referencedResourceNamespace, "{{") {
+		return referencedResourceNamespace, nil
+	}
+	return libsveltostemplate.GetReferenceResourceNamespace(ctx, c,
+		clusterNamespace, clusterName, referencedResourceNamespace, clusterType)
+}
+
+// fastGetReferenceResourceName resolves a referenced resource name, short-circuiting
+// static strings without fetching the Cluster object or invoking html/template.
+func fastGetReferenceResourceName(ctx context.Context, c client.Client,
+	clusterNamespace, clusterName, referencedResourceName string,
+	clusterType libsveltosv1beta1.ClusterType) (string, error) {
+
+	if !strings.Contains(referencedResourceName, "{{") {
+		return referencedResourceName, nil
+	}
+	return libsveltostemplate.GetReferenceResourceName(ctx, c,
+		clusterNamespace, clusterName, referencedResourceName, clusterType)
 }
 
 // stringifyMap converts a map[string]string to a string representation

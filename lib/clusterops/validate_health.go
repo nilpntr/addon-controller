@@ -36,15 +36,14 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/discovery"
-	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/restmapper"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
 	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	"github.com/projectsveltos/addon-controller/pkg/k8scache"
+	"github.com/projectsveltos/addon-controller/pkg/luapool"
 	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/cel"
@@ -525,7 +524,7 @@ func buildAuthHeader(ctx context.Context, remoteConfig *rest.Config,
 		return "", nil
 	}
 
-	dynamicClient, err := dynamic.NewForConfig(remoteConfig)
+	dynamicClient, err := k8scache.GetDynamicClient(remoteConfig)
 	if err != nil {
 		return "", fmt.Errorf("creating dynamic client: %w", err)
 	}
@@ -583,22 +582,24 @@ func fetchResources(ctx context.Context, remoteConfig *rest.Config, check *libsv
 		Kind:    check.Kind,
 	}
 
-	dc := discovery.NewDiscoveryClientForConfigOrDie(remoteConfig)
-	groupResources, err := restmapper.GetAPIGroupResources(dc)
+	entry, err := k8scache.Default().Get(remoteConfig)
 	if err != nil {
 		return nil, err
 	}
-	mapper := restmapper.NewDiscoveryRESTMapper(groupResources)
 
-	d := dynamic.NewForConfigOrDie(remoteConfig)
-
-	mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	mapping, err := entry.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	if err != nil && meta.IsNoMatchError(err) {
+		entry.ResetDiscovery()
+		mapping, err = entry.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	}
 	if err != nil {
 		if meta.IsNoMatchError(err) {
 			return nil, nil
 		}
 		return nil, err
 	}
+
+	d := entry.Dynamic
 
 	resourceId := schema.GroupVersionResource{
 		Group:    gvk.Group,
@@ -680,10 +681,17 @@ func isHealthyBasedOnLua(resource *unstructured.Unstructured, script string,
 		return true, "", nil
 	}
 
-	l := sveltoslua.NewSandboxedState()
-	defer l.Close()
+	proto, err := luapool.Compile(script)
+	if err != nil {
+		logger.V(logs.LogInfo).Info(fmt.Sprintf("compile lua failed: %v", err))
+		return false, "", err
+	}
 
-	sveltoslua.LoadModulesAndRegisterMethods(l)
+	l := luapool.Acquire(lua.Options{})
+	vmHealthy := false
+	defer func() {
+		luapool.Release(l, lua.Options{}, vmHealthy)
+	}()
 
 	// Always inject a metrics table so scripts can safely reference metrics["x"]
 	// even when no queries were executed.
@@ -693,8 +701,7 @@ func isHealthyBasedOnLua(resource *unstructured.Unstructured, script string,
 	}
 	l.SetGlobal("metrics", metricsTable)
 
-	err = l.DoString(script)
-	if err != nil {
+	if err = luapool.LoadProto(l, proto); err != nil {
 		logger.V(logs.LogInfo).Info(fmt.Sprintf("doString failed: %v", err))
 		return false, "", err
 	}
@@ -726,19 +733,41 @@ func isHealthyBasedOnLua(resource *unstructured.Unstructured, script string,
 		return false, "", fmt.Errorf("%s", sveltoslua.LuaTableError)
 	}
 
-	goResult := sveltoslua.ToGoValue(tbl)
-	resultJson, err := json.Marshal(goResult)
-	if err != nil {
-		logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to marshal result: %v", err))
-		return false, "", err
-	}
-
 	var result healthStatus
-	err = json.Unmarshal(resultJson, &result)
-	if err != nil {
-		logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to unmarshal result: %v", err))
-		return false, "", err
+	healthyField := tbl.RawGetString("healthy")
+	msgField := tbl.RawGetString("message")
+	fastParsed := false
+	switch hv := healthyField.(type) {
+	case lua.LBool:
+		result.Healthy = bool(hv)
+		fastParsed = true
+	case *lua.LNilType:
+		result.Healthy = false
+		fastParsed = true
 	}
+	if fastParsed {
+		switch mv := msgField.(type) {
+		case lua.LString:
+			result.Message = string(mv)
+		case *lua.LNilType:
+			result.Message = ""
+		default:
+			fastParsed = false
+		}
+	}
+	if !fastParsed {
+		goResult := sveltoslua.ToGoValue(tbl)
+		resultJson, merr := json.Marshal(goResult)
+		if merr != nil {
+			logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to marshal result: %v", merr))
+			return false, "", merr
+		}
+		if uerr := json.Unmarshal(resultJson, &result); uerr != nil {
+			logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to unmarshal result: %v", uerr))
+			return false, "", uerr
+		}
+	}
+	vmHealthy = true
 
 	if result.Message != "" {
 		logger.V(logs.LogInfo).Info(fmt.Sprintf("message: %s", result.Message))
