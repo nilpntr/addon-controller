@@ -311,6 +311,24 @@ func ensureNamespace(ctx context.Context, c client.Client, name string) error {
 }
 
 func setupClusters(ctx context.Context, c client.Client, ns string, rawKubeconfig []byte, count int) error {
+	// Remove any leftover SveltosClusters beyond count from larger runs (e.g. 50-cluster stress test).
+	var existingList libsveltosv1beta1.SveltosClusterList
+	if err := c.List(ctx, &existingList, client.InNamespace(ns)); err != nil {
+		return err
+	}
+	wantNames := make(map[string]struct{}, count)
+	for i := 0; i < count; i++ {
+		wantNames[fmt.Sprintf("cluster-%d", i)] = struct{}{}
+	}
+	for i := range existingList.Items {
+		sc := &existingList.Items[i]
+		if _, ok := wantNames[sc.Name]; !ok {
+			if err := c.Delete(ctx, sc); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
+	}
+
 	for i := 0; i < count; i++ {
 		name := fmt.Sprintf("cluster-%d", i)
 		targetNS := fmt.Sprintf("%s-t-%d", ns, i)
@@ -521,17 +539,6 @@ func benchProfileDelete(ctx context.Context, c client.Client, profileName, ns, c
 
 func benchFanout(ctx context.Context, c client.Client, ns, profileName string, count, resPerCluster int) error {
 	data := make(map[string]string, resPerCluster)
-	for i := 0; i < resPerCluster; i++ {
-		data[fmt.Sprintf("cm-%02d.yaml", i)] = fmt.Sprintf(`apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: %s-%02d
-  namespace: {{ .Cluster.metadata.labels.target_ns }}
-data:
-  cluster: "{{ .Cluster.metadata.name }}"
-  idx: "%d"
-`, profileName, i, i)
-	}
 	// Note: labels key has hyphen "target-ns", so use index function
 	for i := 0; i < resPerCluster; i++ {
 		data[fmt.Sprintf("cm-%02d.yaml", i)] = fmt.Sprintf(`apiVersion: v1
