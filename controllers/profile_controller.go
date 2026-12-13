@@ -134,7 +134,7 @@ func (r *ProfileReconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ 
 	profile := &configv1beta1.Profile{}
 	if err := r.Get(ctx, req.NamespacedName, profile); err != nil {
 		if apierrors.IsNotFound(err) {
-			setProfileHasMaxUpdate(configv1beta1.ProfileKind, req.Namespace, req.Name, false)
+			deleteProfileMaxUpdateEntry(configv1beta1.ProfileKind, req.Namespace, req.Name)
 			return reconcile.Result{}, nil
 		}
 		logger.Error(err, "Failed to fetch Profile")

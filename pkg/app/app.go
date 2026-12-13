@@ -328,7 +328,7 @@ func initFlags(fs *pflag.FlagSet) {
 		"Number of worker. Workers are used to deploy features in CAPI clusters")
 
 	fs.IntVar(&concurrentReconciles, "concurrent-reconciles", defaultReconcilers,
-		"concurrent reconciles is the maximum number of concurrent Reconciles which can be run. Defaults to 10")
+		fmt.Sprintf("concurrent reconciles is the maximum number of concurrent Reconciles which can be run. Defaults to %d", defaultReconcilers))
 
 	fs.StringVar(&version, "version", "", "current sveltos version")
 
@@ -820,6 +820,13 @@ func startControllersAndWatchers(ctx context.Context, mgr manager.Manager) {
 	controllers.SetWatcherEnqueueFunc(clusterSummaryReconciler.EnqueueClusterSummary)
 	watchersForCAPI = append(watchersForCAPI, clusterSummaryReconciler)
 	watchersForFlux = append(watchersForFlux, clusterSummaryReconciler)
+
+	// Ensure process-wide dynamic GVK reflectors are stopped cleanly on manager shutdown.
+	_ = mgr.Add(manager.RunnableFunc(func(runCtx context.Context) error {
+		<-runCtx.Done()
+		controllers.StopAllWatchers()
+		return nil
+	}))
 
 	// Pre-warm core informers once the cache starts so the first reconciliation does not
 	// pay lazy informer startup latency.

@@ -49,15 +49,18 @@ func (p *fastPatcher) Patch(ctx context.Context, obj client.Object) error {
 	}
 
 	// Snapshot pre-patch status baseline before mainChanged overwrites p.before,
-	// so Status().Patch emits only the fields mutated by this reconciler and never
-	// reverts concurrent worker updates (e.g. DeployedGVKs, HelmReleaseSummaries).
+	// so Status().Patch emits strictly {"status": {...}} with only this reconciler's
+	// deltas (never leaking metadata.resourceVersion/spec and never reverting concurrent
+	// worker status updates like DeployedGVKs or HelmReleaseSummaries).
 	var (
-		desiredStatus any
-		statusBefore  client.Object
+		prePatchStatus any
+		desiredStatus  any
+		statusBefore   client.Object
 	)
 	if statusChanged {
 		statusBefore = p.before
 		if mainChanged {
+			prePatchStatus = cloneStatus(p.before)
 			desiredStatus = cloneStatus(obj)
 		}
 	}
@@ -69,6 +72,10 @@ func (p *fastPatcher) Patch(ctx context.Context, obj client.Object) error {
 		}
 		p.before = obj.DeepCopyObject().(client.Object)
 		if statusChanged {
+			// Build statusBefore from the post-main-patch object (matching metadata/RV/spec)
+			// but with pre-patch status, so MergeFrom produces a status-only JSON patch.
+			statusBefore = p.before.DeepCopyObject().(client.Object)
+			setStatus(statusBefore, prePatchStatus)
 			setStatus(obj, desiredStatus)
 		}
 	}

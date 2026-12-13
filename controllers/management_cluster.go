@@ -69,6 +69,17 @@ func SetManagementClusterAPIReader(reader client.Reader) {
 	resetDriftDetectionAssigner()
 }
 
+// liveReaderFor returns the non-cached managementClusterAPIReader when c is the
+// process-wide managementClusterClient (so conflict retries and linearizable reads
+// bypass stale informer caches in production), while falling back to c itself when
+// callers pass an isolated or fake client in unit tests.
+func liveReaderFor(c client.Client) client.Reader {
+	if managementClusterAPIReader != nil && c == managementClusterClient {
+		return managementClusterAPIReader
+	}
+	return c
+}
+
 func SetDriftdetectionConfigMap(name string) {
 	driftdetectionConfigMap = name
 }

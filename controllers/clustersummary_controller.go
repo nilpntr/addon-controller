@@ -176,6 +176,7 @@ func (r *ClusterSummaryReconciler) EnqueueClusterSummary(namespace, name string)
 	if r.GenericEvents == nil || name == "" {
 		return false
 	}
+	r.expireCooldown(types.NamespacedName{Namespace: namespace, Name: name})
 	ev := event.GenericEvent{
 		Object: &configv1beta1.ClusterSummary{
 			ObjectMeta: metav1.ObjectMeta{
@@ -198,14 +199,15 @@ func (r *ClusterSummaryReconciler) EnqueueClusterSummary(namespace, name string)
 func (r *ClusterSummaryReconciler) NotifyDeployerComplete(
 	clusterNamespace, _, applicant, _ string,
 	_ libsveltosv1beta1.ClusterType,
-	cleanup bool,
+	_ bool,
 	_ error,
 ) {
 	key := types.NamespacedName{Namespace: clusterNamespace, Name: applicant}
 	r.expireCooldown(key)
-	if cleanup {
-		r.expireDeletedInstance(key)
-	}
+	// Always clear any delete throttle too: if a ClusterSummary was marked for
+	// deletion while a deploy (cleanup=false) was in flight, reconcileDelete must
+	// wake up immediately once that deploy completes rather than waiting deleteRequeueAfter.
+	r.expireDeletedInstance(key)
 	r.EnqueueClusterSummary(clusterNamespace, applicant)
 }
 

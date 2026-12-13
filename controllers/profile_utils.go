@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"sort"
@@ -267,8 +268,9 @@ func clusterConfigurationFetcher(ctx context.Context, c client.Client,
 }
 
 // updateClusterConfigurationOwnerReferences adds profile as owner of ClusterConfiguration
+// and returns the latest ClusterConfiguration so subsequent status writes start from a fresh RV.
 func updateClusterConfigurationOwnerReferences(ctx context.Context, c client.Client,
-	profile client.Object, clusterConfiguration *configv1beta1.ClusterConfiguration) error {
+	profile client.Object, clusterConfiguration *configv1beta1.ClusterConfiguration) (*configv1beta1.ClusterConfiguration, error) {
 
 	targetGK := schema.GroupKind{
 		Group: configv1beta1.GroupVersion.Group,
@@ -276,7 +278,7 @@ func updateClusterConfigurationOwnerReferences(ctx context.Context, c client.Cli
 	}
 
 	if util.IsOwnedByObject(clusterConfiguration, profile, targetGK) {
-		return nil
+		return clusterConfiguration, nil
 	}
 
 	ownerRef := metav1.OwnerReference{
@@ -286,6 +288,7 @@ func updateClusterConfigurationOwnerReferences(ctx context.Context, c client.Cli
 		Name:       profile.GetName(),
 	}
 
+	latest := clusterConfiguration
 	fetch := clusterConfigurationFetcher(ctx, c, clusterConfiguration)
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		currentClusterConfiguration, err := fetch()
@@ -294,10 +297,14 @@ func updateClusterConfigurationOwnerReferences(ctx context.Context, c client.Cli
 		}
 
 		currentClusterConfiguration.OwnerReferences = util.EnsureOwnerRef(currentClusterConfiguration.OwnerReferences, ownerRef)
-		return c.Update(ctx, currentClusterConfiguration)
+		if err := c.Update(ctx, currentClusterConfiguration); err != nil {
+			return err
+		}
+		latest = currentClusterConfiguration
+		return nil
 	})
 
-	return err
+	return latest, err
 }
 
 // updateClusterConfiguration updates if necessary ClusterConfiguration given a
@@ -311,12 +318,12 @@ func updateClusterConfigurationWithProfile(ctx context.Context, c client.Client,
 	unlock := clusterops.LockClusterConfiguration(clusterConfiguration.Namespace, clusterConfiguration.Name)
 	defer unlock()
 
-	err := updateClusterConfigurationOwnerReferences(ctx, c, profile, clusterConfiguration)
+	latest, err := updateClusterConfigurationOwnerReferences(ctx, c, profile, clusterConfiguration)
 	if err != nil {
 		return err
 	}
 
-	err = updateClusterConfigurationProfileResources(ctx, c, profile, clusterConfiguration)
+	err = updateClusterConfigurationProfileResources(ctx, c, profile, latest)
 	if err != nil {
 		return err
 	}
@@ -598,10 +605,19 @@ func cleanClusterConfigurationOwnerReferences(ctx context.Context, c client.Clie
 	}
 
 	deleted := false
+	attempt := 0
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		deleted = false
-		currentClusterConfiguration, err := getClusterConfiguration(ctx, c,
-			clusterConfiguration.Namespace, clusterConfiguration.Name)
+		reader := client.Reader(c)
+		if attempt > 0 {
+			reader = liveReaderFor(c)
+		}
+		attempt++
+		currentClusterConfiguration := &configv1beta1.ClusterConfiguration{}
+		err := reader.Get(ctx, types.NamespacedName{
+			Namespace: clusterConfiguration.Namespace,
+			Name:      clusterConfiguration.Name,
+		}, currentClusterConfiguration)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				deleted = true
@@ -634,9 +650,18 @@ func cleanClusterConfigurationOwnerReferences(ctx context.Context, c client.Clie
 func cleanClusterConfigurationProfileResources(ctx context.Context, c client.Client, profile client.Object,
 	clusterConfiguration *configv1beta1.ClusterConfiguration) error {
 
+	attempt := 0
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		currentClusterConfiguration, err := getClusterConfiguration(ctx, c,
-			clusterConfiguration.Namespace, clusterConfiguration.Name)
+		reader := client.Reader(c)
+		if attempt > 0 {
+			reader = liveReaderFor(c)
+		}
+		attempt++
+		currentClusterConfiguration := &configv1beta1.ClusterConfiguration{}
+		err := reader.Get(ctx, types.NamespacedName{
+			Namespace: clusterConfiguration.Namespace,
+			Name:      clusterConfiguration.Name,
+		}, currentClusterConfiguration)
 		if err != nil {
 			// If ClusterConfiguration is not found, nothing to do here.
 			// ClusterConfiguration is removed if (Cluster)Profile was the last owner.
@@ -862,7 +887,6 @@ func createClusterSummary(ctx context.Context, c client.Client, profileScope *sc
 					UID:        profileScope.Profile.GetUID(),
 				},
 			},
-			Annotations: profileScope.Profile.GetAnnotations(),
 		},
 		Spec: configv1beta1.ClusterSummarySpec{
 			ClusterNamespace:   cluster.Namespace,
@@ -872,10 +896,12 @@ func createClusterSummary(ctx context.Context, c client.Client, profileScope *sc
 	}
 
 	clusterSummary.Spec.ClusterType = clusterproxy.GetClusterType(cluster)
-	clusterSummary.Labels = profileScope.Profile.GetLabels()
+	// Always clone Labels and Annotations so concurrent fan-out goroutines never alias
+	// or mutate profileScope.Profile's live maps (prevents concurrent map write crashes).
+	clusterSummary.Labels = maps.Clone(profileScope.Profile.GetLabels())
 	addClusterSummaryLabels(clusterSummary, profileScope, cluster)
 	// Copy annotation. Paused annotation might be set on ClusterProfile.
-	clusterSummary.Annotations = profileScope.Profile.GetAnnotations()
+	clusterSummary.Annotations = maps.Clone(profileScope.Profile.GetAnnotations())
 
 	return c.Create(ctx, clusterSummary)
 }
@@ -1300,11 +1326,14 @@ func cleanClusterSummaries(ctx context.Context, c client.Client, profileScope *s
 				mu.Lock()
 				foundClusterSummaries = true
 				mu.Unlock()
-				err = c.Delete(ctx, currentClusterSummary)
-				if err != nil && !apierrors.IsNotFound(err) {
-					profileScope.Error(err, fmt.Sprintf("failed to delete ClusterSummary for cluster %s/%s",
-						cs.Namespace, cs.Name))
-					return err
+				// Skip redundant DELETE RPCs when the ClusterSummary is already terminating.
+				if currentClusterSummary.DeletionTimestamp.IsZero() {
+					err = c.Delete(ctx, currentClusterSummary)
+					if err != nil && !apierrors.IsNotFound(err) {
+						profileScope.Error(err, fmt.Sprintf("failed to delete ClusterSummary for cluster %s/%s",
+							cs.Namespace, cs.Name))
+						return err
+					}
 				}
 			}
 		}

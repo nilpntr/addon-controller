@@ -28,6 +28,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -91,15 +92,19 @@ func StartSpan(ctx context.Context, name string, attrs ...attribute.KeyValue) (c
 
 const maxErrorMessageLen = 256
 
-// sanitizeErrorMessage caps error messages exported to OpenTelemetry spans so large
-// rendered templates or sensitive payloads are never exported verbatim.
+// sanitizeErrorMessage caps error messages exported to OpenTelemetry spans on a valid
+// UTF-8 rune boundary so large rendered templates or sensitive payloads are never exported verbatim.
 func sanitizeErrorMessage(err error) string {
 	if err == nil {
 		return ""
 	}
 	msg := err.Error()
 	if len(msg) > maxErrorMessageLen {
-		msg = msg[:maxErrorMessageLen] + "...[truncated]"
+		cut := maxErrorMessageLen
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut] + "...[truncated]"
 	}
 	return msg
 }
@@ -215,6 +220,7 @@ func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) 
 
 	shutdown := func(shutdownCtx context.Context) error {
 		tracingEnabled.Store(false)
+		globalTracer.Store(&tracerHolder{t: noop.NewTracerProvider().Tracer(tracerName)})
 		err := tp.Shutdown(shutdownCtx)
 		for _, c := range closers {
 			if cerr := c(); cerr != nil && err == nil {
@@ -323,9 +329,13 @@ func (e *FileSpanExporter) Close() error {
 
 // WrapTransport wraps an http.RoundTripper to emit lightweight OpenTelemetry spans
 // for Kubernetes API calls (tagging discovery requests and HTTP status codes/conflicts).
+// Avoids double-wrapping if rt is already a k8sTracingTransport.
 func WrapTransport(clusterRole string, rt http.RoundTripper) http.RoundTripper {
 	if rt == nil {
 		rt = http.DefaultTransport
+	}
+	if _, already := rt.(*k8sTracingTransport); already {
+		return rt
 	}
 	return &k8sTracingTransport{
 		clusterRole: clusterRole,
@@ -336,6 +346,34 @@ func WrapTransport(clusterRole string, rt http.RoundTripper) http.RoundTripper {
 type k8sTracingTransport struct {
 	clusterRole string
 	base        http.RoundTripper
+}
+
+// WrappedRoundTripper exposes the underlying transport for client-go helpers.
+func (t *k8sTracingTransport) WrappedRoundTripper() http.RoundTripper {
+	return t.base
+}
+
+// CloseIdleConnections forwards idle connection cleanup through nested wrappers
+// so http.Client.CloseIdleConnections() works on LRU eviction and invalidation.
+func (t *k8sTracingTransport) CloseIdleConnections() {
+	type closeIdler interface {
+		CloseIdleConnections()
+	}
+	type wrapper interface {
+		WrappedRoundTripper() http.RoundTripper
+	}
+	cur := t.base
+	for cur != nil {
+		if ci, ok := cur.(closeIdler); ok {
+			ci.CloseIdleConnections()
+			return
+		}
+		if w, ok := cur.(wrapper); ok {
+			cur = w.WrappedRoundTripper()
+		} else {
+			return
+		}
+	}
 }
 
 func (t *k8sTracingTransport) RoundTrip(req *http.Request) (*http.Response, error) {

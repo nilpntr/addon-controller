@@ -498,7 +498,8 @@ func undeployResources(ctx context.Context, c client.Client,
 			return combinedErr
 		}
 	} else {
-		err = pushModeUndeployResources(ctx, c, clusterSummary, libsveltosv1beta1.FeatureResources, logger)
+		directUndeployAllowed, _ := o.HandlerOptions[directUndeployAllowedOption].(bool)
+		err = pushModeUndeployResources(ctx, c, clusterSummary, libsveltosv1beta1.FeatureResources, directUndeployAllowed, logger)
 		combinedErr := errors.Join(localUndeployErr, err)
 		if combinedErr != nil {
 			return combinedErr
@@ -516,7 +517,7 @@ func undeployResources(ctx context.Context, c client.Client,
 }
 
 func pushModeUndeployResources(ctx context.Context, c client.Client, clusterSummary *configv1beta1.ClusterSummary,
-	featureID libsveltosv1beta1.FeatureID, logger logr.Logger) error {
+	featureID libsveltosv1beta1.FeatureID, directUndeployAllowed bool, logger logr.Logger) error {
 
 	clusterNamespace := clusterSummary.Spec.ClusterNamespace
 	clusterName := clusterSummary.Spec.ClusterName
@@ -550,7 +551,7 @@ func pushModeUndeployResources(ctx context.Context, c client.Client, clusterSumm
 	// cluster-wide LIST scans across shared clusters during fleet teardown.
 	var directHandled bool
 	resourceReports, directHandled, err = tryDirectUndeployFromClusterConfig(ctx, c,
-		remoteRestConfig, remoteClient, featureID, clusterSummary, deployedGVKs, logger)
+		remoteRestConfig, remoteClient, featureID, clusterSummary, deployedGVKs, directUndeployAllowed, logger)
 	if err != nil {
 		return err
 	}

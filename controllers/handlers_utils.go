@@ -79,6 +79,11 @@ const (
 	// were deployed before clusterAnnotation was introduced.
 	clusterSummaryAnnotation = "projectsveltos.io/clustersummary"
 
+	// directUndeployAllowedOption is passed via deployer.Options.HandlerOptions when the
+	// feature was FeatureStatusProvisioned immediately before transitioning to Removing,
+	// allowing pushModeUndeployResources to use the fast ClusterConfiguration-backed undeploy.
+	directUndeployAllowedOption = "directUndeployAllowed"
+
 	deploymentTypeAnnotation     = "projectsveltos.io/deploymenttype"
 	subresourcesAnnotation       = "projectsveltos.io/subresources"
 	pathAnnotation               = "path"
@@ -754,15 +759,25 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 	// Phase 2: validate local profile restrictions and pre-ensure unique namespaces once,
 	// then apply independent resources concurrently.
 	if len(parList) > 0 {
+		validParList := make([]*unstructured.Unstructured, 0, len(parList))
 		for _, p := range parList {
 			// Adjust namespace before validating and ensuring unique namespaces so we know the final target namespace.
 			if err := adjustNamespace(ctx, p, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 				clusterSummary.Spec.ClusterType, deployingToMgmtCluster, logger); err != nil {
-				if clusterSummary.Spec.ClusterProfileSpec.ContinueOnError {
-					continue
-				}
 				errorPrefix := fmt.Sprintf("deploying resource %s %s/%s (deploy to management cluster: %v) failed",
 					p.GetKind(), p.GetNamespace(), p.GetName(), deployingToMgmtCluster)
+				if clusterSummary.Spec.ClusterProfileSpec.ContinueOnError {
+					errorMsg += fmt.Sprintf("%s: %v", errorPrefix, err)
+					resource := &libsveltosv1beta1.Resource{
+						Name:      p.GetName(),
+						Namespace: p.GetNamespace(),
+						Group:     p.GroupVersionKind().Group,
+						Kind:      p.GetKind(),
+						Version:   p.GroupVersionKind().Version,
+					}
+					reports = recordResourceApplyError(reports, clusterSummary.Spec.ClusterProfileSpec.SyncMode, resource, err)
+					continue
+				}
 				return reports, fmt.Errorf("%s: %w", errorPrefix, err)
 			}
 			// Enforce local Profile namespace & kind restrictions BEFORE ensureNS so a tenant
@@ -780,36 +795,70 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 					p.GetKind(), p.GetNamespace(), p.GetName(), deployingToMgmtCluster)
 				return reports, fmt.Errorf("%s: %w", errorPrefix, err)
 			}
+			validParList = append(validParList, p)
 		}
 
-		const maxParallelApplies = 32
-		results := make([]singleResult, len(parList))
-		sem := make(chan struct{}, min(maxParallelApplies, len(parList)))
-		var wg sync.WaitGroup
-		for i, p := range parList {
-			wg.Add(1)
-			sem <- struct{}{}
-			go func(idx int, pol *unstructured.Unstructured) {
-				defer wg.Done()
-				defer func() { <-sem }()
-				results[idx] = applyOne(pol, true)
-			}(i, p)
-		}
-		wg.Wait()
-
-		for i := range results {
-			res := &results[i]
-			reports = append(reports, res.reports...)
-			conflictErrorMsg += res.conflictMsg
-			errorMsg += res.errMsg
-			if res.fatalErr != nil {
-				if conflictErrorMsg != "" {
-					var ce *deployer.ConflictError
-					if errors.As(res.fatalErr, &ce) {
-						return reports, deployer.NewConflictError(conflictErrorMsg)
-					}
+		// Re-check for duplicate (GVK, namespace, name) keys after adjustNamespace has
+		// normalized default/cluster namespaces; fall back to sequential if a duplicate emerged.
+		hasPostAdjustDup := false
+		if len(validParList) > 1 {
+			seenPost := make(map[string]struct{}, len(validParList))
+			for _, p := range validParList {
+				k := p.GroupVersionKind().String() + "/" + p.GetNamespace() + "/" + p.GetName()
+				if _, exists := seenPost[k]; exists {
+					hasPostAdjustDup = true
+					break
 				}
-				return reports, res.fatalErr
+				seenPost[k] = struct{}{}
+			}
+		}
+
+		if len(validParList) == 1 || hasPostAdjustDup {
+			for _, p := range validParList {
+				res := applyOne(p, true)
+				reports = append(reports, res.reports...)
+				conflictErrorMsg += res.conflictMsg
+				errorMsg += res.errMsg
+				if res.fatalErr != nil {
+					if conflictErrorMsg != "" {
+						var ce *deployer.ConflictError
+						if errors.As(res.fatalErr, &ce) {
+							return reports, deployer.NewConflictError(conflictErrorMsg)
+						}
+					}
+					return reports, res.fatalErr
+				}
+			}
+		} else if len(validParList) > 1 {
+			const maxParallelApplies = 32
+			results := make([]singleResult, len(validParList))
+			sem := make(chan struct{}, min(maxParallelApplies, len(validParList)))
+			var wg sync.WaitGroup
+			for i, p := range validParList {
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(idx int, pol *unstructured.Unstructured) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					results[idx] = applyOne(pol, true)
+				}(i, p)
+			}
+			wg.Wait()
+
+			for i := range results {
+				res := &results[i]
+				reports = append(reports, res.reports...)
+				conflictErrorMsg += res.conflictMsg
+				errorMsg += res.errMsg
+				if res.fatalErr != nil {
+					if conflictErrorMsg != "" {
+						var ce *deployer.ConflictError
+						if errors.As(res.fatalErr, &ce) {
+							return reports, deployer.NewConflictError(conflictErrorMsg)
+						}
+					}
+					return reports, res.fatalErr
+				}
 			}
 		}
 	}
@@ -1615,7 +1664,14 @@ func processDeployedGVKs(ctx context.Context, isMgmtCluster bool, remoteConfig *
 
 	processSingleGVK := func(gvk schema.GroupVersionKind) ([]libsveltosv1beta1.ResourceReport, error) {
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("removing stale resources for GVK %s", gvk.String()))
+		beforeMap := time.Now()
 		mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		if err != nil && meta.IsNoMatchError(err) {
+			// Refresh cached discovery once before treating NoKindMatchError as "CRD absent"
+			// so a CRD installed after the cluster-admin mapper was populated is never skipped.
+			entry.ResetDiscoveryIfOlderThan(beforeMap)
+			mapping, err = mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		}
 		if err != nil {
 			// if CRDs does not exist anymore, ignore error. No instances of
 			// such CRD can be left anyway.
@@ -1634,12 +1690,13 @@ func processDeployedGVKs(ctx context.Context, isMgmtCluster bool, remoteConfig *
 		}
 
 		namespaced := mapping.Scope.Name() == meta.RESTScopeNameNamespace
+		beforeList := time.Now()
 		items, err := listDeployedResources(ctx, d, resourceId, &listOptions, namespaced, watchNamespaces)
 		if err != nil {
-			// If a CRD was deleted after discovery was cached, force a discovery reset
+			// If a CRD was deleted after discovery was cached, refresh discovery (coalesced)
 			// and treat a vanished GVK as having no remaining instances instead of failing forever.
 			if apierrors.IsNotFound(err) {
-				entry.ForceResetDiscovery()
+				entry.ResetDiscoveryIfOlderThan(beforeList)
 				if _, reErr := mapper.RESTMapping(gvk.GroupKind(), gvk.Version); reErr != nil && meta.IsNoMatchError(reErr) {
 					logger.V(logs.LogDebug).Info(fmt.Sprintf("GVK %s no longer exists after discovery reset, skipping cleanup",
 						gvk.String()))
@@ -1774,10 +1831,10 @@ func specHasLocalDeploymentType(clusterSummary *configv1beta1.ClusterSummary,
 }
 
 // getPrevDeployedResources reads the previously deployed Local and Remote resources recorded
-// in ClusterConfiguration for (clusterSummary, profileRef, featureID). Uses the cached client
-// so it incurs zero network RPCs. Returns found=false when ClusterConfiguration or the profile
-// entry does not exist (e.g. DryRun or unit tests without ClusterConfiguration).
-func getPrevDeployedResources(ctx context.Context, c client.Client,
+// in ClusterConfiguration for (clusterSummary, profileRef, featureID). Callers that require
+// linearizable reads (e.g. direct undeploy) should pass managementClusterAPIReader when available.
+// Returns found=false when ClusterConfiguration or the profile entry does not exist.
+func getPrevDeployedResources(ctx context.Context, c client.Reader,
 	clusterSummary *configv1beta1.ClusterSummary, profileRef *corev1.ObjectReference,
 	featureID libsveltosv1beta1.FeatureID,
 ) (prevLocal, prevRemote []configv1beta1.DeployedResource, found bool) {
@@ -1855,11 +1912,14 @@ func allPrevResourcesStillDeployed(prev []configv1beta1.DeployedResource,
 // (GVK, Namespace, Name) recorded in ClusterConfiguration when the last deployment reached
 // FeatureStatusProvisioned and every deployed GVK is accounted for, avoiding O(N^2) cluster-wide
 // LIST scans during fleet teardown while still running full deployer.UndeployStaleResource checks.
-// Returns (reports, handled, err). When handled is false, callers fall back to undeployStaleResources.
+// Groups multiple namespaced resources of the same (GVK, Namespace) into a single namespace-scoped
+// label-filtered LIST (falling back to per-item Get on 403) so read RPCs scale by namespace rather
+// than per resource. Returns (reports, handled, err). When handled is false, callers fall back to
+// undeployStaleResources.
 func tryDirectUndeployFromClusterConfig(ctx context.Context, c client.Client,
 	remoteConfig *rest.Config, remoteClient client.Client,
 	featureID libsveltosv1beta1.FeatureID, clusterSummary *configv1beta1.ClusterSummary,
-	deployedGVKs []schema.GroupVersionKind, logger logr.Logger,
+	deployedGVKs []schema.GroupVersionKind, directUndeployAllowed bool, logger logr.Logger,
 ) (reports []libsveltosv1beta1.ResourceReport, handled bool, retErr error) {
 
 	if remoteConfig == nil || clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun {
@@ -1867,7 +1927,7 @@ func tryDirectUndeployFromClusterConfig(ctx context.Context, c client.Client,
 	}
 
 	fs := getFeatureSummaryForFeatureID(clusterSummary, featureID)
-	if fs == nil || fs.Status != libsveltosv1beta1.FeatureStatusProvisioned {
+	if !directUndeployAllowed && (fs == nil || fs.Status != libsveltosv1beta1.FeatureStatusProvisioned) {
 		return nil, false, nil
 	}
 
@@ -1876,7 +1936,9 @@ func tryDirectUndeployFromClusterConfig(ctx context.Context, c client.Client,
 		return nil, false, nil
 	}
 
-	_, prevRemote, hasPrevCC := getPrevDeployedResources(ctx, c, clusterSummary, profileRef, featureID)
+	// Read ClusterConfiguration through the live API reader when available so a lagging
+	// informer cache can never miss a recently added resource of an already-covered GVK.
+	_, prevRemote, hasPrevCC := getPrevDeployedResources(ctx, liveReaderFor(c), clusterSummary, profileRef, featureID)
 	if !hasPrevCC || len(prevRemote) == 0 {
 		return nil, false, nil
 	}
@@ -1929,10 +1991,25 @@ func tryDirectUndeployFromClusterConfig(ctx context.Context, c client.Client,
 
 	leavePolicies := isLeavePolicies(clusterSummary, logger)
 	emptyPolicies := map[string]libsveltosv1beta1.Resource{}
+	reasonSelector := labels.Set{deployer.ReasonLabel: string(featureID)}.String()
 
-	deleteOne := func(res configv1beta1.DeployedResource) (*libsveltosv1beta1.ResourceReport, error) {
+	undeployObj := func(u *unstructured.Unstructured) (*libsveltosv1beta1.ResourceReport, error) {
+		if v, ok := u.GetAnnotations()[deploymentTypeAnnotation]; ok && v != string(configv1beta1.DeploymentTypeRemote) {
+			return nil, nil
+		}
+		skipKey, skipVal := getClusterScopingAnnotation(u, false, clusterSummary)
+		return deployer.UndeployStaleResource(ctx, skipKey, skipVal, remoteClient,
+			profile, leavePolicies, false, *u, emptyPolicies, logger)
+	}
+
+	deleteByGet := func(res configv1beta1.DeployedResource) (*libsveltosv1beta1.ResourceReport, error) {
 		gvk := schema.GroupVersionKind{Group: res.Group, Version: res.Version, Kind: res.Kind}
+		beforeMap := time.Now()
 		dr, _, err := entry.DynamicResourceInterface(gvk, res.Namespace)
+		if err != nil && meta.IsNoMatchError(err) {
+			entry.ResetDiscoveryIfOlderThan(beforeMap)
+			dr, _, err = entry.DynamicResourceInterface(gvk, res.Namespace)
+		}
 		if err != nil {
 			if meta.IsNoMatchError(err) {
 				return nil, nil
@@ -1946,16 +2023,135 @@ func tryDirectUndeployFromClusterConfig(ctx context.Context, c client.Client,
 			}
 			return nil, err
 		}
-		if v, ok := u.GetAnnotations()[deploymentTypeAnnotation]; ok && v != string(configv1beta1.DeploymentTypeRemote) {
+		if v, ok := u.GetLabels()[deployer.ReasonLabel]; ok && v != string(featureID) {
 			return nil, nil
 		}
-		skipKey, skipVal := getClusterScopingAnnotation(u, false, clusterSummary)
-		return deployer.UndeployStaleResource(ctx, skipKey, skipVal, remoteClient,
-			profile, leavePolicies, false, *u, emptyPolicies, logger)
+		return undeployObj(u)
 	}
 
-	if len(prevRemote) == 1 {
-		rr, err := deleteOne(prevRemote[0])
+	// Group resources by (GVK, Namespace) so batches of >=2 namespaced resources in the same
+	// namespace use 1 namespace-scoped label-filtered LIST instead of N individual GETs.
+	type gvkNSKey struct {
+		gvk schema.GroupVersionKind
+		ns  string
+	}
+	type gvkNSGroup struct {
+		key   gvkNSKey
+		items []configv1beta1.DeployedResource
+	}
+	groupIdx := make(map[gvkNSKey]int, len(prevRemote))
+	groups := make([]gvkNSGroup, 0, len(prevRemote))
+	for i := range prevRemote {
+		r := prevRemote[i]
+		k := gvkNSKey{
+			gvk: schema.GroupVersionKind{Group: r.Group, Version: r.Version, Kind: r.Kind},
+			ns:  r.Namespace,
+		}
+		if idx, ok := groupIdx[k]; ok {
+			groups[idx].items = append(groups[idx].items, r)
+		} else {
+			groupIdx[k] = len(groups)
+			groups = append(groups, gvkNSGroup{key: k, items: []configv1beta1.DeployedResource{r}})
+		}
+	}
+
+	// Collect matched objects from namespace-scoped LISTs and remaining per-item GETs.
+	var (
+		listMatched []unstructured.Unstructured
+		getTargets  []configv1beta1.DeployedResource
+	)
+
+	for gi := range groups {
+		grp := &groups[gi]
+		if grp.key.ns == "" || len(grp.items) < 2 {
+			getTargets = append(getTargets, grp.items...)
+			continue
+		}
+
+		beforeMap := time.Now()
+		mapping, mErr := entry.Mapper.RESTMapping(grp.key.gvk.GroupKind(), grp.key.gvk.Version)
+		if mErr != nil && meta.IsNoMatchError(mErr) {
+			entry.ResetDiscoveryIfOlderThan(beforeMap)
+			mapping, mErr = entry.Mapper.RESTMapping(grp.key.gvk.GroupKind(), grp.key.gvk.Version)
+		}
+		if mErr != nil {
+			if meta.IsNoMatchError(mErr) {
+				continue
+			}
+			return nil, true, mErr
+		}
+		if mapping.Scope.Name() != meta.RESTScopeNameNamespace {
+			getTargets = append(getTargets, grp.items...)
+			continue
+		}
+
+		gvr := schema.GroupVersionResource{
+			Group:    grp.key.gvk.Group,
+			Version:  grp.key.gvk.Version,
+			Resource: mapping.Resource.Resource,
+		}
+
+		expectedNames := make(map[string]struct{}, len(grp.items))
+		for _, item := range grp.items {
+			expectedNames[item.Name] = struct{}{}
+		}
+
+		// Paginated consistent namespace-scoped LIST with exact ReasonLabel selector.
+		var (
+			continueToken string
+			fallbackToGet bool
+		)
+		beforeList := time.Now()
+		for {
+			l, lErr := entry.Dynamic.Resource(gvr).Namespace(grp.key.ns).List(ctx, metav1.ListOptions{
+				LabelSelector: reasonSelector,
+				Continue:      continueToken,
+			})
+			if lErr != nil {
+				if apierrors.IsForbidden(lErr) {
+					fallbackToGet = true
+					break
+				}
+				if apierrors.IsNotFound(lErr) {
+					entry.ResetDiscoveryIfOlderThan(beforeList)
+					if _, reErr := entry.Mapper.RESTMapping(grp.key.gvk.GroupKind(), grp.key.gvk.Version); reErr != nil && meta.IsNoMatchError(reErr) {
+						break
+					}
+					// Namespace itself may already be deleted.
+					break
+				}
+				return nil, true, lErr
+			}
+			for j := range l.Items {
+				if _, want := expectedNames[l.Items[j].GetName()]; want {
+					listMatched = append(listMatched, l.Items[j])
+				}
+			}
+			continueToken = l.GetContinue()
+			if continueToken == "" {
+				break
+			}
+		}
+		if fallbackToGet {
+			getTargets = append(getTargets, grp.items...)
+		}
+	}
+
+	totalOps := len(listMatched) + len(getTargets)
+	if totalOps == 0 {
+		return []libsveltosv1beta1.ResourceReport{}, true, nil
+	}
+
+	if totalOps == 1 {
+		var (
+			rr  *libsveltosv1beta1.ResourceReport
+			err error
+		)
+		if len(listMatched) == 1 {
+			rr, err = undeployObj(&listMatched[0])
+		} else {
+			rr, err = deleteByGet(getTargets[0])
+		}
 		if err != nil {
 			return nil, true, err
 		}
@@ -1970,22 +2166,33 @@ func tryDirectUndeployFromClusterConfig(ctx context.Context, c client.Client,
 		rr  *libsveltosv1beta1.ResourceReport
 		err error
 	}
-	results := make([]delRes, len(prevRemote))
-	sem := make(chan struct{}, min(maxParallel, len(prevRemote)))
+	results := make([]delRes, totalOps)
+	sem := make(chan struct{}, min(maxParallel, totalOps))
 	var wg sync.WaitGroup
-	for i := range prevRemote {
+	for i := range listMatched {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, obj unstructured.Unstructured) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			rr, err := undeployObj(&obj)
+			results[idx] = delRes{rr: rr, err: err}
+		}(i, listMatched[i])
+	}
+	offset := len(listMatched)
+	for i := range getTargets {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(idx int, r configv1beta1.DeployedResource) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			rr, err := deleteOne(r)
+			rr, err := deleteByGet(r)
 			results[idx] = delRes{rr: rr, err: err}
-		}(i, prevRemote[i])
+		}(offset+i, getTargets[i])
 	}
 	wg.Wait()
 
-	out := make([]libsveltosv1beta1.ResourceReport, 0, len(prevRemote))
+	out := make([]libsveltosv1beta1.ResourceReport, 0, totalOps)
 	for i := range results {
 		if results[i].err != nil {
 			return nil, true, results[i].err
@@ -2157,8 +2364,8 @@ func updateDeployedGroupVersionKind(ctx context.Context, clusterSummary *configv
 	attempt := 0
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		reader := client.Reader(c)
-		if attempt > 0 && managementClusterAPIReader != nil {
-			reader = managementClusterAPIReader
+		if attempt > 0 {
+			reader = liveReaderFor(c)
 		}
 		attempt++
 		err := reader.Get(ctx,

@@ -315,7 +315,7 @@ func validateHealthPolicy(ctx context.Context, mgmtClient client.Client, cluster
 
 	// Metrics-only check: no resource kind specified, evaluate the script once.
 	if check.Kind == "" {
-		return evaluateMetricsOnly(check, metricsData, l)
+		return evaluateMetricsOnly(ctx, check, metricsData, l)
 	}
 
 	list, err := fetchResources(ctx, remoteConfig, check)
@@ -346,7 +346,7 @@ func validateHealthPolicy(ctx context.Context, mgmtClient client.Client, cluster
 		l.V(logs.LogDebug).Info("examing resource's health")
 		var healthy bool
 		var msg string
-		healthy, msg, err = isHealthyBasedOnLua(&list.Items[i], check.Script, metricsData, logger)
+		healthy, msg, err = isHealthyBasedOnLuaWithContext(ctx, &list.Items[i], check.Script, metricsData, logger)
 		if err != nil {
 			return err
 		}
@@ -369,14 +369,14 @@ func validateHealthPolicy(ctx context.Context, mgmtClient client.Client, cluster
 
 // evaluateMetricsOnly runs the Lua script once with no resource argument,
 // using only the metric values collected from MetricSource.
-func evaluateMetricsOnly(check *libsveltosv1beta1.ValidateHealth, metricsData map[string]float64,
+func evaluateMetricsOnly(ctx context.Context, check *libsveltosv1beta1.ValidateHealth, metricsData map[string]float64,
 	logger logr.Logger) error {
 
 	if check.Script == "" {
 		return fmt.Errorf("validateHealth %s: metric-only check (no kind set) requires a Lua script", check.Name)
 	}
 
-	healthy, msg, err := isHealthyBasedOnLua(nil, check.Script, metricsData, logger)
+	healthy, msg, err := isHealthyBasedOnLuaWithContext(ctx, nil, check.Script, metricsData, logger)
 	if err != nil {
 		return err
 	}
@@ -588,9 +588,10 @@ func fetchResources(ctx context.Context, remoteConfig *rest.Config, check *libsv
 		return nil, err
 	}
 
+	beforeMap := time.Now()
 	mapping, err := entry.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 	if err != nil && meta.IsNoMatchError(err) {
-		entry.ResetDiscovery()
+		entry.ResetDiscoveryIfOlderThan(beforeMap)
 		mapping, err = entry.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 	}
 	if err != nil {
@@ -621,12 +622,13 @@ func fetchResources(ctx context.Context, remoteConfig *rest.Config, check *libsv
 		options.FieldSelector += fmt.Sprintf("metadata.namespace=%s", check.Namespace)
 	}
 
+	beforeList := time.Now()
 	list, err := d.Resource(resourceId).List(ctx, options)
 	if err != nil {
-		// If a CRD was deleted after discovery was cached, force a discovery reset
+		// If a CRD was deleted after discovery was cached, refresh discovery (coalesced)
 		// and treat a vanished GVK as no resources instead of failing permanently.
 		if apierrors.IsNotFound(err) {
-			entry.ForceResetDiscovery()
+			entry.ResetDiscoveryIfOlderThan(beforeList)
 			if _, reErr := entry.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version); reErr != nil && meta.IsNoMatchError(reErr) {
 				return nil, nil
 			}
@@ -683,7 +685,13 @@ func isHealthyBasedOnCELRules(resource *unstructured.Unstructured, rules []libsv
 func isHealthyBasedOnLua(resource *unstructured.Unstructured, script string,
 	metricsData map[string]float64, logger logr.Logger,
 ) (healthy bool, msg string, err error) {
-	_, span := sveltosotel.StartSpan(context.Background(), "lua.health_eval")
+	return isHealthyBasedOnLuaWithContext(context.Background(), resource, script, metricsData, logger)
+}
+
+func isHealthyBasedOnLuaWithContext(ctx context.Context, resource *unstructured.Unstructured, script string,
+	metricsData map[string]float64, logger logr.Logger,
+) (healthy bool, msg string, err error) {
+	ctx, span := sveltosotel.StartSpan(ctx, "lua.health_eval")
 	defer func() { sveltosotel.EndSpan(span, err) }()
 
 	if script == "" {
@@ -696,10 +704,9 @@ func isHealthyBasedOnLua(resource *unstructured.Unstructured, script string,
 		return false, "", err
 	}
 
-	l, cancelLua := luapool.AcquireWithContext(context.Background(), lua.Options{})
-	vmHealthy := false
+	l, cancelLua := luapool.AcquireWithContext(ctx, lua.Options{})
 	defer func() {
-		luapool.Release(l, lua.Options{}, vmHealthy)
+		luapool.Release(l, lua.Options{}, true)
 		cancelLua()
 	}()
 
@@ -777,7 +784,6 @@ func isHealthyBasedOnLua(resource *unstructured.Unstructured, script string,
 			return false, "", uerr
 		}
 	}
-	vmHealthy = true
 
 	if result.Message != "" {
 		logger.V(logs.LogInfo).Info(fmt.Sprintf("message: %s", result.Message))

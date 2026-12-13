@@ -17,12 +17,16 @@ limitations under the License.
 package k8scache_test
 
 import (
+	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/flowcontrol"
 
 	"github.com/projectsveltos/addon-controller/pkg/k8scache"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 )
 
 func TestCacheReuseAndIdentity(t *testing.T) {
@@ -65,4 +69,64 @@ func TestCacheReuseAndIdentity(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+type fakeIdleCloserTransport struct {
+	closed atomic.Int32
+}
+
+func (f *fakeIdleCloserTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+}
+
+func (f *fakeIdleCloserTransport) CloseIdleConnections() {
+	f.closed.Add(1)
+}
+
+func TestNilConfigAndUncacheableRateLimiter(t *testing.T) {
+	c := k8scache.NewCache()
+
+	if _, err := c.Get(nil); err == nil {
+		t.Fatal("expected error from Get(nil)")
+	}
+	if key := k8scache.ConfigKey(nil); key != ([32]byte{}) {
+		t.Fatalf("expected zero key for ConfigKey(nil), got %x", key)
+	}
+
+	// Config with custom RateLimiter must bypass the shared cache so callers never
+	// inherit each other's rate limiter.
+	cfgA := &rest.Config{
+		Host:        "https://127.0.0.1:6443",
+		BearerToken: "tok-rl",
+		RateLimiter: flowcontrol.NewTokenBucketRateLimiter(10, 20),
+	}
+	cfgB := &rest.Config{
+		Host:        "https://127.0.0.1:6443",
+		BearerToken: "tok-rl",
+		RateLimiter: flowcontrol.NewTokenBucketRateLimiter(10, 20),
+	}
+	eA, err := c.Get(cfgA)
+	if err != nil {
+		t.Fatalf("Get cfgA: %v", err)
+	}
+	eB, err := c.Get(cfgB)
+	if err != nil {
+		t.Fatalf("Get cfgB: %v", err)
+	}
+	if eA == eB {
+		t.Fatal("expected configs with custom RateLimiter to bypass shared cache")
+	}
+
+	// Verify CloseIdleConnections forwards through sveltosotel.WrapTransport.
+	base := &fakeIdleCloserTransport{}
+	wrapped := sveltosotel.WrapTransport("test", base)
+	type idleCloser interface{ CloseIdleConnections() }
+	ic, ok := wrapped.(idleCloser)
+	if !ok {
+		t.Fatal("expected wrapped OTel transport to implement CloseIdleConnections")
+	}
+	ic.CloseIdleConnections()
+	if got := base.closed.Load(); got != 1 {
+		t.Fatalf("expected underlying CloseIdleConnections to be called once, got %d", got)
+	}
 }

@@ -1982,13 +1982,40 @@ func deployHelmChart(ctx context.Context, dCtx *deploymentContext,
 	return currentRelease, report, nil
 }
 
-var repoDownloadSF singleflight.Group
+var (
+	repoDownloadSF singleflight.Group
+	repoIndexLocks [64]sync.Mutex
+)
+
+func lockRepoIndex(cacheDir, name string) func() {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(cacheDir); i++ {
+		h ^= uint64(cacheDir[i])
+		h *= prime64
+	}
+	h ^= 0
+	h *= prime64
+	for i := 0; i < len(name); i++ {
+		h ^= uint64(name[i])
+		h *= prime64
+	}
+	mu := &repoIndexLocks[h%uint64(len(repoIndexLocks))]
+	mu.Lock()
+	return mu.Unlock
+}
 
 // repoEntryMatches verifies that an existing Helm repository entry matches the exact
 // requested URL, credentials, and TLS settings before reusing it.
 func repoEntryMatches(existing *repo.Entry, repoURL string, opts *registryClientOptions) bool {
 	if existing == nil {
 		return false
+	}
+	if opts == nil {
+		opts = &registryClientOptions{}
 	}
 	return existing.URL == repoURL &&
 		existing.Username == opts.username &&
@@ -1999,6 +2026,10 @@ func repoEntryMatches(existing *repo.Entry, repoURL string, opts *registryClient
 // repoAddOrUpdate adds/updates repo with given name and url
 func repoAddOrUpdate(settings *cli.EnvSettings, name, repoURL string, registryOptions *registryClientOptions,
 	logger logr.Logger) error {
+
+	if registryOptions == nil {
+		registryOptions = &registryClientOptions{}
+	}
 
 	logger = logger.WithValues("repoURL", repoURL, "repoName", name)
 
@@ -2030,6 +2061,12 @@ func repoAddOrUpdate(settings *cli.EnvSettings, name, repoURL string, registryOp
 	sfKey := hex.EncodeToString(keyHash.Sum(nil))
 
 	_, err, _ := repoDownloadSF.Do(sfKey, func() (any, error) {
+		// Serialize index file downloads and storage updates per (RepositoryCache, name)
+		// so concurrent callers with different URLs/credentials for the same repo name
+		// never race writing <RepositoryCache>/<name>-index.yaml.
+		unlockIdx := lockRepoIndex(settings.RepositoryCache, name)
+		defer unlockIdx()
+
 		storageMu.Lock()
 		if repoEntryMatches(storage.Get(name), repoURL, registryOptions) {
 			storageMu.Unlock()
@@ -3764,8 +3801,8 @@ func updateStatusForReferencedHelmReleases(ctx context.Context, c client.Client,
 	attempt := 0
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		reader := client.Reader(c)
-		if attempt > 0 && managementClusterAPIReader != nil {
-			reader = managementClusterAPIReader
+		if attempt > 0 {
+			reader = liveReaderFor(c)
 		}
 		attempt++
 		err = reader.Get(ctx,
@@ -3793,7 +3830,8 @@ func updateStatusForReferencedHelmReleases(ctx context.Context, c client.Client,
 			return err
 		}
 
-		if reflect.DeepEqual(currentClusterSummary.Status.HelmReleaseSummaries, summaries) {
+		if (len(currentClusterSummary.Status.HelmReleaseSummaries) == 0 && len(summaries) == 0) ||
+			reflect.DeepEqual(currentClusterSummary.Status.HelmReleaseSummaries, summaries) {
 			return nil
 		}
 
@@ -3841,8 +3879,8 @@ func updateStatusForNonReferencedHelmReleases(ctx context.Context, c client.Clie
 	attempt := 0
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		reader := client.Reader(c)
-		if attempt > 0 && managementClusterAPIReader != nil {
-			reader = managementClusterAPIReader
+		if attempt > 0 {
+			reader = liveReaderFor(c)
 		}
 		attempt++
 		err := reader.Get(ctx,
@@ -3863,8 +3901,8 @@ func updateStatusForNonReferencedHelmReleases(ctx context.Context, c client.Clie
 			}
 		}
 
-		if len(currentClusterSummary.Status.HelmReleaseSummaries) == len(helmReleaseSummaries) &&
-			(len(helmReleaseSummaries) == 0 || reflect.DeepEqual(currentClusterSummary.Status.HelmReleaseSummaries, helmReleaseSummaries)) {
+		if len(helmReleaseSummaries) > 0 &&
+			reflect.DeepEqual(currentClusterSummary.Status.HelmReleaseSummaries, helmReleaseSummaries) {
 			return nil
 		}
 

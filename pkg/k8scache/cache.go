@@ -27,6 +27,7 @@ import (
 	"container/list"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"math"
 	"net/http"
 	"sort"
@@ -91,6 +92,20 @@ func (e *Entry) ResetDiscovery() {
 	e.resetMu.Lock()
 	defer e.resetMu.Unlock()
 	if time.Since(e.lastReset) < minResetInterval {
+		return
+	}
+	e.CachedDiscovery.Invalidate()
+	e.Mapper.Reset()
+	e.lastReset = time.Now()
+}
+
+// ResetDiscoveryIfOlderThan invalidates discovery & mapper only if the last reset
+// occurred strictly before `before`, coalescing concurrent 404/NoMatch storms to a
+// single refresh while still immediately refreshing newly-added or deleted CRDs.
+func (e *Entry) ResetDiscoveryIfOlderThan(before time.Time) {
+	e.resetMu.Lock()
+	defer e.resetMu.Unlock()
+	if !e.lastReset.Before(before) {
 		return
 	}
 	e.CachedDiscovery.Invalidate()
@@ -203,12 +218,19 @@ func isCacheable(cfg *rest.Config) bool {
 	if cfg == nil {
 		return false
 	}
-	return cfg.Transport == nil && cfg.Dial == nil && cfg.Proxy == nil
+	return cfg.Transport == nil &&
+		cfg.Dial == nil &&
+		cfg.Proxy == nil &&
+		cfg.RateLimiter == nil &&
+		cfg.AuthConfigPersister == nil
 }
 
 // ConfigKey computes a length-prefixed, collision-resistant identity digest for all
 // security-relevant and connection-relevant fields of a rest.Config.
 func ConfigKey(cfg *rest.Config) [32]byte {
+	if cfg == nil {
+		return [32]byte{}
+	}
 	h := sha256.New()
 	var lenBuf [8]byte
 	writeBytes := func(b []byte) {
@@ -286,6 +308,7 @@ func ConfigKey(cfg *rest.Config) [32]byte {
 		writeStr(cfg.ExecProvider.Command)
 		writeStr(cfg.ExecProvider.APIVersion)
 		writeStr(cfg.ExecProvider.InstallHint)
+		writeStr(string(cfg.ExecProvider.InteractiveMode))
 		writeBool(cfg.ExecProvider.ProvideClusterInfo)
 		writeUint64(uint64(len(cfg.ExecProvider.Args)))
 		for _, a := range cfg.ExecProvider.Args {
@@ -318,10 +341,13 @@ func ConfigKey(cfg *rest.Config) [32]byte {
 		writeBool(false)
 	}
 
-	// Rate limits & timeout
+	// Rate limits, timeout, compression, user-agent & content type
 	writeUint64(uint64(math.Float32bits(cfg.QPS)))
 	writeUint64(uint64(cfg.Burst))
 	writeUint64(uint64(cfg.Timeout))
+	writeBool(cfg.DisableCompression)
+	writeStr(cfg.UserAgent)
+	writeStr(cfg.ContentConfig.ContentType)
 
 	var sum [32]byte
 	copy(sum[:], h.Sum(nil))
@@ -330,6 +356,9 @@ func ConfigKey(cfg *rest.Config) [32]byte {
 
 // Get returns a cached Entry for cfg, creating it once via singleflight on cache miss.
 func (c *Cache) Get(cfg *rest.Config) (*Entry, error) {
+	if cfg == nil {
+		return nil, errors.New("k8scache: nil rest.Config")
+	}
 	if !isCacheable(cfg) {
 		return buildEntry(cfg)
 	}
@@ -459,7 +488,8 @@ func buildEntry(src *rest.Config) (*Entry, error) {
 	watchCfg.Timeout = 0
 	watchDynClient, err := dynamic.NewForConfigAndClient(watchCfg, watchHTTPClient)
 	if err != nil {
-		watchDynClient = dynClient
+		httpClient.CloseIdleConnections()
+		return nil, err
 	}
 
 	clientset, err := kubernetes.NewForConfigAndClient(cfg, httpClient)

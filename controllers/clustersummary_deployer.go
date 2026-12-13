@@ -636,6 +636,11 @@ func (r *ClusterSummaryReconciler) processUndeployResult(ctx context.Context, cl
 		}
 	}
 
+	// Capture whether the feature was cleanly Provisioned BEFORE overwriting status to
+	// FeatureStatusRemoving so pushModeUndeployResources can safely use the O(N) direct
+	// undeploy fast path even when a worker picks up the job after the status update lands.
+	wasProvisioned := r.isFeatureDeployed(clusterSummary, f.id)
+
 	if status == nil {
 		if isPullMode &&
 			r.isFeatureWaitingForAgentRemoval(clusterSummaryScope, f.id) &&
@@ -652,9 +657,14 @@ func (r *ClusterSummaryReconciler) processUndeployResult(ctx context.Context, cl
 	}
 
 	logger.V(logs.LogDebug).Info("queueing request to un-deploy")
+	undeployOpts := deployer.Options{
+		HandlerOptions: map[string]any{
+			directUndeployAllowedOption: wasProvisioned,
+		},
+	}
 	if err := r.Deployer.Deploy(ctx, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 		clusterSummary.Name, string(f.id), clusterSummary.Spec.ClusterType, true, genericUndeploy, programDuration,
-		deployer.Options{}); err != nil {
+		undeployOpts); err != nil {
 		r.updateFeatureStatus(clusterSummaryScope, f.id, status, nil, err, logger)
 		return err
 	}

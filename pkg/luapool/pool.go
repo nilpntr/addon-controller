@@ -107,17 +107,9 @@ func Compile(script string) (*lua.FunctionProto, error) {
 	return proto, nil
 }
 
-// Acquire creates a fresh, isolated, sandboxed *lua.LState with Sveltos modules loaded
-// and a default execution timeout context to prevent infinite-loop worker DoS.
-// Always call Release(l, opts, ok) when done (which closes the state).
-func Acquire(opts lua.Options) *lua.LState {
-	l, _ := AcquireWithContext(context.Background(), opts)
-	return l
-}
-
 // AcquireWithContext creates a fresh, isolated, sandboxed *lua.LState bound to ctx
-// (enforcing defaultLuaTimeout when ctx has no shorter deadline) and returns the state
-// along with a cancel function that must be invoked after Release.
+// capped at defaultLuaTimeout (honoring any shorter deadline already on ctx) and returns
+// the state along with a cancel function that must be invoked after Release.
 func AcquireWithContext(ctx context.Context, opts lua.Options) (*lua.LState, context.CancelFunc) {
 	var l *lua.LState
 	if opts.CallStackSize == 0 && opts.RegistrySize == 0 {
@@ -130,12 +122,7 @@ func AcquireWithContext(ctx context.Context, opts lua.Options) (*lua.LState, con
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		ctx, cancel = context.WithTimeout(ctx, defaultLuaTimeout)
-	} else {
-		ctx, cancel = context.WithCancel(ctx)
-	}
+	ctx, cancel := context.WithTimeout(ctx, defaultLuaTimeout)
 	l.SetContext(ctx)
 	return l, cancel
 }

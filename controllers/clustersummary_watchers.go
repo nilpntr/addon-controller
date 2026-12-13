@@ -115,6 +115,20 @@ func initializeManager(l logr.Logger, config *rest.Config, c client.Client) {
 	}
 }
 
+// StopAllWatchers stops all active dynamic GVK reflectors cleanly (called on manager shutdown).
+func StopAllWatchers() {
+	m := getManager()
+	if m == nil {
+		return
+	}
+	m.watchMu.Lock()
+	for gvk, cancel := range m.watchers {
+		cancel()
+		delete(m.watchers, gvk)
+	}
+	m.watchMu.Unlock()
+}
+
 // getManager returns the manager instance
 func getManager() *manager {
 	return managerInstance
@@ -445,25 +459,30 @@ func (m *manager) getListerWatcher(gvk *schema.GroupVersionKind) (cache.ListerWa
 	}, nil
 }
 
-// discardingStore implements cache.ReflectorStore for use with a cache.Reflector, but never
-// retains a full copy of any object: every Add/Update/Delete - including the ones replayed
-// from the initial List - is forwarded straight to the handler and then dropped. The only
-// state kept is, per watched object, its last-seen Generation (a single int64, not the whole
-// object): templateResourceRefsWatchedIgnoreStatus consumers only care whether Spec/Metadata
-// changed (a Generation bump), not status-only updates, and a Reflector's ReflectorStore.Update
-// is only ever given the new object, never the old one - so that one comparison is the one
-// piece of state this store can't discard.
+// discardingStore implements cache.ReflectorStore for use with a cache.Reflector without
+// retaining full copies of watched objects. It tracks only each object's last-seen
+// Generation and ResourceVersion so:
+//   - Initial list sync seeds known state without firing a startup storm.
+//   - Subsequent relists (e.g. after 410 Gone or apiserver restart) diff added, updated
+//     (including ConfigMap/Secret data changes where Generation stays 0), and deleted
+//     objects, and prune removed keys so memory stays bounded.
+type discardingStoreEntry struct {
+	generation      int64
+	resourceVersion string
+}
+
 type discardingStore struct {
 	handler func(oldGeneration *int64, newObj client.Object)
 
 	mu          sync.Mutex
-	generations map[corev1.ObjectReference]int64
+	initialized bool
+	entries     map[corev1.ObjectReference]discardingStoreEntry
 }
 
 func newDiscardingStore(handler func(oldGeneration *int64, newObj client.Object)) *discardingStore {
 	return &discardingStore{
-		handler:     handler,
-		generations: make(map[corev1.ObjectReference]int64),
+		handler: handler,
+		entries: make(map[corev1.ObjectReference]discardingStoreEntry),
 	}
 }
 
@@ -489,7 +508,10 @@ func (s *discardingStore) Add(obj interface{}) error {
 	}
 
 	s.mu.Lock()
-	s.generations[ref] = o.GetGeneration()
+	s.entries[ref] = discardingStoreEntry{
+		generation:      o.GetGeneration(),
+		resourceVersion: o.GetResourceVersion(),
+	}
 	s.mu.Unlock()
 
 	s.handler(nil, o)
@@ -503,12 +525,16 @@ func (s *discardingStore) Update(obj interface{}) error {
 	}
 
 	s.mu.Lock()
-	oldGeneration, known := s.generations[ref]
-	s.generations[ref] = o.GetGeneration()
+	prev, known := s.entries[ref]
+	s.entries[ref] = discardingStoreEntry{
+		generation:      o.GetGeneration(),
+		resourceVersion: o.GetResourceVersion(),
+	}
 	s.mu.Unlock()
 
 	if known {
-		s.handler(&oldGeneration, o)
+		oldGen := prev.generation
+		s.handler(&oldGen, o)
 	} else {
 		s.handler(nil, o)
 	}
@@ -522,23 +548,74 @@ func (s *discardingStore) Delete(obj interface{}) error {
 	}
 
 	s.mu.Lock()
-	delete(s.generations, ref)
+	delete(s.entries, ref)
 	s.mu.Unlock()
 
 	s.handler(nil, o)
 	return nil
 }
 
-// Replace is invoked by the Reflector on initial list / relist. Seed known generations
-// without triggering a storm of spurious Add notifications for pre-existing objects.
+// Replace is invoked by the Reflector on initial list and after watch relists (e.g. 410 Gone).
+// On the first call, it seeds known state without firing a startup storm. On subsequent relists,
+// it diffs adds, RV-changed updates, and deletions (pruning absent keys) and invokes s.handler.
 func (s *discardingStore) Replace(list []interface{}, _ string) error {
+	type notification struct {
+		oldGen *int64
+		obj    client.Object
+	}
+
 	s.mu.Lock()
+	if !s.initialized {
+		for i := range list {
+			if ref, o, ok := refForObject(list[i]); ok {
+				s.entries[ref] = discardingStoreEntry{
+					generation:      o.GetGeneration(),
+					resourceVersion: o.GetResourceVersion(),
+				}
+			}
+		}
+		s.initialized = true
+		s.mu.Unlock()
+		return nil
+	}
+
+	next := make(map[corev1.ObjectReference]discardingStoreEntry, len(list))
+	var notify []notification
 	for i := range list {
-		if ref, o, ok := refForObject(list[i]); ok {
-			s.generations[ref] = o.GetGeneration()
+		ref, o, ok := refForObject(list[i])
+		if !ok {
+			continue
+		}
+		cur := discardingStoreEntry{
+			generation:      o.GetGeneration(),
+			resourceVersion: o.GetResourceVersion(),
+		}
+		next[ref] = cur
+		prev, existed := s.entries[ref]
+		if !existed {
+			notify = append(notify, notification{oldGen: nil, obj: o})
+		} else if prev.resourceVersion != cur.resourceVersion {
+			oldGen := prev.generation
+			notify = append(notify, notification{oldGen: &oldGen, obj: o})
 		}
 	}
+	// Synthesize Delete notifications for any objects removed during the watch gap.
+	for ref := range s.entries {
+		if _, stillPresent := next[ref]; !stillPresent {
+			deleted := &unstructured.Unstructured{}
+			deleted.SetAPIVersion(ref.APIVersion)
+			deleted.SetKind(ref.Kind)
+			deleted.SetNamespace(ref.Namespace)
+			deleted.SetName(ref.Name)
+			notify = append(notify, notification{oldGen: nil, obj: deleted})
+		}
+	}
+	s.entries = next
 	s.mu.Unlock()
+
+	for i := range notify {
+		s.handler(notify[i].oldGen, notify[i].obj)
+	}
 	return nil
 }
 
@@ -624,9 +701,12 @@ func (m *manager) notifyConsumer(consumer *corev1.ObjectReference) {
 		return
 	}
 
+	notifyCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		currentRequestor := &configv1beta1.ClusterSummary{}
-		err := m.Get(context.TODO(),
+		err := m.Get(notifyCtx,
 			types.NamespacedName{Namespace: consumer.Namespace, Name: consumer.Name},
 			currentRequestor)
 		if err != nil {
@@ -641,7 +721,7 @@ func (m *manager) notifyConsumer(consumer *corev1.ObjectReference) {
 			currentRequestor.Annotations = map[string]string{}
 		}
 		currentRequestor.Annotations[retriggerAnnotation] = time.Now().UTC().Format(time.RFC3339Nano)
-		return m.Update(context.TODO(), currentRequestor)
+		return m.Update(notifyCtx, currentRequestor)
 	})
 	if err != nil {
 		// TODO: if this fails, there is no way to reconcile the ClusterSummary

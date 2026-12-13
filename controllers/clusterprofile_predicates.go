@@ -131,22 +131,21 @@ func (DependenciesHashChangedPredicate) Update(e event.UpdateEvent) bool {
 	return changed
 }
 
-// profilesWithMaxUpdate tracks owning ClusterProfile/Profile keys whose Spec.MaxUpdate is set.
-// When MaxUpdate is nil, ClusterSummary Provisioned transitions do not advance any rollout wave,
-// so ClusterSummaryForProfilePredicate skips them to avoid redundant ClusterProfile reconciles.
-var profilesWithMaxUpdate sync.Map // key: "<Kind>/<ns>/<name>" -> struct{}
+// profilesWithMaxUpdate tracks owning ClusterProfile/Profile keys and whether their Spec.MaxUpdate is set.
+// Stores a tri-state boolean: true (MaxUpdate != nil), false (MaxUpdate == nil), or absent (unknown/cold-start).
+// On cold-start (unknown), UpdateFunc fails open so active MaxUpdate waves are never delayed after restart.
+var profilesWithMaxUpdate sync.Map // key: "<Kind>/<ns>/<name>" -> bool
 
 func profileMaxUpdateKey(kind, namespace, name string) string {
 	return kind + "/" + namespace + "/" + name
 }
 
 func setProfileHasMaxUpdate(kind, namespace, name string, hasMaxUpdate bool) {
-	k := profileMaxUpdateKey(kind, namespace, name)
-	if hasMaxUpdate {
-		profilesWithMaxUpdate.Store(k, struct{}{})
-	} else {
-		profilesWithMaxUpdate.Delete(k)
-	}
+	profilesWithMaxUpdate.Store(profileMaxUpdateKey(kind, namespace, name), hasMaxUpdate)
+}
+
+func deleteProfileMaxUpdateEntry(kind, namespace, name string) {
+	profilesWithMaxUpdate.Delete(profileMaxUpdateKey(kind, namespace, name))
 }
 
 // ClusterSummaryForProfilePredicate triggers owning ClusterProfile/Profile reconciliation
@@ -189,8 +188,11 @@ func ClusterSummaryForProfilePredicate(ownerKind string) predicate.Funcs {
 			if ownerKind == configv1beta1.ProfileKind {
 				ns = newCS.GetNamespace()
 			}
-			_, hasMaxUpdate := profilesWithMaxUpdate.Load(profileMaxUpdateKey(ownerKind, ns, name))
-			return hasMaxUpdate
+			val, known := profilesWithMaxUpdate.Load(profileMaxUpdateKey(ownerKind, ns, name))
+			if !known {
+				return true
+			}
+			return val.(bool)
 		},
 	}
 }

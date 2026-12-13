@@ -104,7 +104,7 @@ func (r *ClusterProfileReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	clusterProfile := &configv1beta1.ClusterProfile{}
 	if err := r.Get(ctx, req.NamespacedName, clusterProfile); err != nil {
 		if apierrors.IsNotFound(err) {
-			setProfileHasMaxUpdate(configv1beta1.ClusterProfileKind, "", req.Name, false)
+			deleteProfileMaxUpdateEntry(configv1beta1.ClusterProfileKind, "", req.Name)
 			return reconcile.Result{}, nil
 		}
 		logger.Error(err, "Failed to fetch ClusterProfile")

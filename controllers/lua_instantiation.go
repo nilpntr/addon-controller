@@ -83,9 +83,8 @@ func instantiateWithLuaScript(ctx context.Context, config *rest.Config, c client
 		RegistrySize:  getLuaRegistrySize(),
 	}
 	l, cancelLua := luapool.AcquireWithContext(ctx, luaOpts)
-	vmHealthy := false
 	defer func() {
-		luapool.Release(l, luaOpts, vmHealthy)
+		luapool.Release(l, luaOpts, true)
 		cancelLua()
 	}()
 
@@ -125,10 +124,8 @@ func instantiateWithLuaScript(ctx context.Context, config *rest.Config, c client
 	resVal := tbl.RawGetString("resources")
 	switch v := resVal.(type) {
 	case lua.LString:
-		vmHealthy = true
 		return string(v), nil
 	case *lua.LNilType:
-		vmHealthy = true
 		return "", nil
 	}
 
@@ -147,6 +144,5 @@ func instantiateWithLuaScript(ctx context.Context, config *rest.Config, c client
 		return "", err
 	}
 
-	vmHealthy = true
 	return result.Resources, nil
 }

@@ -70,6 +70,7 @@ const (
 	permission0755   = 0755
 	maxSize          = int64(20 * 1024 * 1024)
 	maxTotalTarBytes = int64(256 * 1024 * 1024)
+	maxTarEntries    = 10000
 )
 
 // kustomizeRenderMutex serializes krusty.Kustomizer.Run because kyaml v0.21.2
@@ -402,7 +403,8 @@ func undeployKustomizeRefs(ctx context.Context, c client.Client,
 			return err
 		}
 	} else {
-		err = pushModeUndeployResources(ctx, c, clusterSummary, libsveltosv1beta1.FeatureKustomize, logger)
+		directUndeployAllowed, _ := o.HandlerOptions[directUndeployAllowedOption].(bool)
+		err = pushModeUndeployResources(ctx, c, clusterSummary, libsveltosv1beta1.FeatureKustomize, directUndeployAllowed, logger)
 		if err != nil {
 			return err
 		}
@@ -1471,6 +1473,7 @@ func extractTarGz(src, dest string) error {
 	cleanDest := filepath.Clean(dest)
 	destPrefix := cleanDest + string(filepath.Separator)
 	var totalExtracted int64
+	entryCount := 0
 
 	// Iterate over each file in the tarball and extract it to the destination
 	for {
@@ -1480,6 +1483,11 @@ func extractTarGz(src, dest string) error {
 		}
 		if err != nil {
 			return err
+		}
+
+		entryCount++
+		if entryCount > maxTarEntries {
+			return fmt.Errorf("tar archive exceeded maximum entry count (%d)", maxTarEntries)
 		}
 
 		if isSkippableTarEntry(header.Name) {
@@ -1497,13 +1505,17 @@ func extractTarGz(src, dest string) error {
 				return err
 			}
 		case archivetar.TypeReg:
+			if target == cleanDest {
+				return fmt.Errorf("tar archive regular file entry %q collides with destination root", header.Name)
+			}
 			remaining := maxTotalTarBytes - totalExtracted
 			if remaining <= 0 {
 				return fmt.Errorf("tar archive exceeded maximum extracted size (%d bytes)", maxTotalTarBytes)
 			}
 			limit := min(maxSize, remaining)
+			safeMode := (os.FileMode(header.Mode) & 0o644) | 0o600
 			//nolint: gosec // OK
-			file, err := os.OpenFile(target, os.O_CREATE|os.O_RDWR|os.O_TRUNC, os.FileMode(header.Mode))
+			file, err := os.OpenFile(target, os.O_CREATE|os.O_RDWR|os.O_TRUNC, safeMode)
 			if err != nil {
 				return err
 			}
