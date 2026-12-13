@@ -31,7 +31,6 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"sync"
 	"text/template"
 
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
@@ -40,6 +39,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -51,6 +51,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	"github.com/projectsveltos/addon-controller/pkg/k8scache"
 	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
@@ -61,17 +62,12 @@ import (
 	"github.com/projectsveltos/libsveltos/lib/k8s_utils"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	"github.com/projectsveltos/libsveltos/lib/pullmode"
-	libsveltostemplate "github.com/projectsveltos/libsveltos/lib/template"
 )
 
 const (
 	permission0600 = 0600
 	permission0755 = 0755
 	maxSize        = int64(20 * 1024 * 1024)
-)
-
-var (
-	kustomizeRenderMutex sync.Mutex
 )
 
 // buildKustomization wraps krusty.MakeKustomizer with the following settings:
@@ -81,11 +77,6 @@ func buildKustomization(fs filesys.FileSystem, dirPath string) (res resmap.ResMa
 	_, span := sveltosotel.StartSpan(context.Background(), "kustomize.build",
 		attribute.String("kustomize.path", dirPath))
 	defer func() { sveltosotel.EndSpan(span, retErr) }()
-
-	// Temporary workaround for concurrent map read and map write bug
-	// https://github.com/kubernetes-sigs/kustomize/issues/3659
-	kustomizeRenderMutex.Lock()
-	defer kustomizeRenderMutex.Unlock()
 
 	buildOptions := &krusty.Options{
 		LoadRestrictions: kustomizetypes.LoadRestrictionsNone,
@@ -167,6 +158,10 @@ func processKustomizeDeployment(ctx context.Context, remoteRestConfig *rest.Conf
 	c := getManagementClusterClient()
 
 	// Irrespective of error, update deployed gvks. Otherwise cleanup won't happen in case
+	prevGVKs := getDeployedGroupVersionKinds(clusterSummary, libsveltosv1beta1.FeatureKustomize)
+	prevFeatureSummary := getFeatureSummaryForFeatureID(clusterSummary, libsveltosv1beta1.FeatureKustomize)
+	wasProvisioned := prevFeatureSummary != nil && prevFeatureSummary.Status == libsveltosv1beta1.FeatureStatusProvisioned
+
 	var gvkErr error
 	clusterSummary, gvkErr = updateDeployedGroupVersionKind(ctx, clusterSummary, libsveltosv1beta1.FeatureKustomize,
 		localResourceReports, remoteResourceReports, logger)
@@ -177,6 +172,15 @@ func processKustomizeDeployment(ctx context.Context, remoteRestConfig *rest.Conf
 	profileRef, err := configv1beta1.GetProfileRef(clusterSummary)
 	if err != nil {
 		return err
+	}
+
+	isDryRun := clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun
+	var (
+		prevLocal, prevRemote []configv1beta1.DeployedResource
+		hasPrevCC             bool
+	)
+	if !isPullMode && !isDryRun {
+		prevLocal, prevRemote, hasPrevCC = getPrevDeployedResources(ctx, c, clusterSummary, profileRef, libsveltosv1beta1.FeatureKustomize)
 	}
 
 	remoteDeployed := make([]libsveltosv1beta1.Resource, len(remoteResourceReports))
@@ -202,9 +206,8 @@ func processKustomizeDeployment(ctx context.Context, remoteRestConfig *rest.Conf
 		}
 
 		// TODO: track resource deployed in the management cluster
-		isDrynRun := clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun
 		clean := !clusterSummary.DeletionTimestamp.IsZero()
-		err = clusterops.UpdateClusterConfiguration(ctx, c, isDrynRun, clean, clusterSummary.Spec.ClusterNamespace,
+		err = clusterops.UpdateClusterConfiguration(ctx, c, isDryRun, clean, clusterSummary.Spec.ClusterNamespace,
 			clusterSummary.Spec.ClusterName, clusterSummary.Spec.ClusterType, profileRef, featureHandler.id, resourceDeployed, nil)
 		if err != nil {
 			return err
@@ -220,12 +223,30 @@ func processKustomizeDeployment(ctx context.Context, remoteRestConfig *rest.Conf
 	// Agent in the managed cluster will take care of this for SveltosClusters in pull mode. We still need to
 	// clean stale resources deployed in the management cluster
 	var undeployed []libsveltosv1beta1.ResourceReport
-	_, undeployed, err = cleanStaleKustomizeResources(ctx, clusterSummary, localResourceReports,
-		remoteResourceReports, logger)
-	if err != nil {
-		return err
+	if len(prevGVKs) > 0 {
+		needLocalCleanup := len(localResourceReports) > 0 || isDryRun ||
+			specHasLocalDeploymentType(clusterSummary, libsveltosv1beta1.FeatureKustomize) ||
+			!hasPrevCC || len(prevLocal) > 0
+		if needLocalCleanup && !isDryRun && !isPullMode && wasProvisioned && hasPrevCC &&
+			allPrevResourcesStillDeployed(prevLocal, localResourceReports) {
+			needLocalCleanup = false
+		}
+
+		needRemoteCleanup := !isPullMode
+		if needRemoteCleanup && !isDryRun && wasProvisioned && hasPrevCC &&
+			allPrevResourcesStillDeployed(prevRemote, remoteResourceReports) {
+			needRemoteCleanup = false
+		}
+
+		if needLocalCleanup || needRemoteCleanup {
+			_, undeployed, err = cleanStaleKustomizeResourcesWithOpts(ctx, clusterSummary, prevGVKs,
+				needLocalCleanup, needRemoteCleanup, localResourceReports, remoteResourceReports, logger)
+			if err != nil {
+				return err
+			}
+			remoteResourceReports = append(remoteResourceReports, undeployed...)
+		}
 	}
-	remoteResourceReports = append(remoteResourceReports, undeployed...)
 
 	err = handleWatchers(ctx, clusterSummary, localResourceReports, featureHandler)
 	if err != nil {
@@ -284,35 +305,48 @@ func commitPullModeKustomizeStaging(ctx context.Context, c client.Client, cluste
 func cleanStaleKustomizeResources(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
 	localResourceReports, remoteResourceReports []libsveltosv1beta1.ResourceReport, logger logr.Logger,
 ) (localUndeployed, remoteUndeployed []libsveltosv1beta1.ResourceReport, err error) {
+	gvks := getDeployedGroupVersionKinds(clusterSummary, libsveltosv1beta1.FeatureKustomize)
+	return cleanStaleKustomizeResourcesWithOpts(ctx, clusterSummary, gvks, true, true,
+		localResourceReports, remoteResourceReports, logger)
+}
 
-	// Only resources previously deployed by ClusterSummary are removed here. Even if profile is created by serviceAccount
-	// use cluster-admin account to do the removal
-	remoteClient, err := clustercache.GetManager().GetKubernetesClient(ctx, getManagementClusterClient(),
-		clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, "", "", clusterSummary.Spec.ClusterType,
-		logger)
-	if err != nil {
-		return nil, nil, err
+func cleanStaleKustomizeResourcesWithOpts(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
+	gvks []schema.GroupVersionKind, cleanLocal, cleanRemote bool,
+	localResourceReports, remoteResourceReports []libsveltosv1beta1.ResourceReport, logger logr.Logger,
+) (localUndeployed, remoteUndeployed []libsveltosv1beta1.ResourceReport, err error) {
+
+	if cleanLocal {
+		// Clean stale resources in the management cluster
+		localUndeployed, err = cleanKustomizeResourcesWithGVKs(ctx, true, getManagementClusterConfig(),
+			getManagementClusterClient(), clusterSummary, gvks, localResourceReports, logger)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
-	cacheMgr := clustercache.GetManager()
-	remoteRestConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, getManagementClusterClient(), clusterSummary.Spec.ClusterNamespace,
-		clusterSummary.Spec.ClusterName, "", "", clusterSummary.Spec.ClusterType, logger)
-	if err != nil {
-		return nil, nil, err
-	}
+	if cleanRemote {
+		// Only resources previously deployed by ClusterSummary are removed here. Even if profile is created by serviceAccount
+		// use cluster-admin account to do the removal
+		remoteClient, err := clustercache.GetManager().GetKubernetesClient(ctx, getManagementClusterClient(),
+			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, "", "", clusterSummary.Spec.ClusterType,
+			logger)
+		if err != nil {
+			return localUndeployed, nil, err
+		}
 
-	// Clean stale resources in the management cluster
-	localUndeployed, err = cleanKustomizeResources(ctx, true, getManagementClusterConfig(), getManagementClusterClient(),
-		clusterSummary, localResourceReports, logger)
-	if err != nil {
-		return nil, nil, err
-	}
+		cacheMgr := clustercache.GetManager()
+		remoteRestConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, getManagementClusterClient(), clusterSummary.Spec.ClusterNamespace,
+			clusterSummary.Spec.ClusterName, "", "", clusterSummary.Spec.ClusterType, logger)
+		if err != nil {
+			return localUndeployed, nil, err
+		}
 
-	// Clean stale resources in the remote cluster
-	remoteUndeployed, err = cleanKustomizeResources(ctx, false, remoteRestConfig, remoteClient,
-		clusterSummary, remoteResourceReports, logger)
-	if err != nil {
-		return nil, nil, err
+		// Clean stale resources in the remote cluster
+		remoteUndeployed, err = cleanKustomizeResourcesWithGVKs(ctx, false, remoteRestConfig, remoteClient,
+			clusterSummary, gvks, remoteResourceReports, logger)
+		if err != nil {
+			return localUndeployed, remoteUndeployed, err
+		}
 	}
 
 	return localUndeployed, remoteUndeployed, nil
@@ -343,12 +377,15 @@ func undeployKustomizeRefs(ctx context.Context, c client.Client,
 
 	logger.V(logs.LogDebug).Info("undeployKustomizeRefs")
 
-	// Undeploy from management cluster
-	_, err = undeployStaleResources(ctx, true, getManagementClusterConfig(), c, libsveltosv1beta1.FeatureKustomize,
-		clusterSummary, getDeployedGroupVersionKinds(clusterSummary, libsveltosv1beta1.FeatureKustomize),
-		map[string]libsveltosv1beta1.Resource{}, logger)
-	if err != nil {
-		return err
+	// Undeploy from management cluster only if local resources were ever deployed.
+	profileRef, _ := configv1beta1.GetProfileRef(clusterSummary)
+	if hasLocalDeployedResources(ctx, c, clusterSummary, profileRef, libsveltosv1beta1.FeatureKustomize, nil) {
+		_, err = undeployStaleResources(ctx, true, getManagementClusterConfig(), c, libsveltosv1beta1.FeatureKustomize,
+			clusterSummary, getDeployedGroupVersionKinds(clusterSummary, libsveltosv1beta1.FeatureKustomize),
+			map[string]libsveltosv1beta1.Resource{}, logger)
+		if err != nil {
+			return err
+		}
 	}
 
 	if isPullMode {
@@ -475,7 +512,7 @@ func getHashFromKustomizationRef(ctx context.Context, c client.Client, clusterSu
 	}
 
 	var result string
-	namespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, c, clusterSummary.Spec.ClusterNamespace,
+	namespace, err := fastGetReferenceResourceNamespace(ctx, c, clusterSummary.Spec.ClusterNamespace,
 		clusterSummary.Spec.ClusterName, kustomizationRef.Namespace, clusterSummary.Spec.ClusterType)
 	if err != nil {
 		logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to instantiate namespace for %s: %v",
@@ -484,7 +521,7 @@ func getHashFromKustomizationRef(ctx context.Context, c client.Client, clusterSu
 		return nil, nil, nil
 	}
 
-	name, err := libsveltostemplate.GetReferenceResourceName(ctx, c, clusterSummary.Spec.ClusterNamespace,
+	name, err := fastGetReferenceResourceName(ctx, c, clusterSummary.Spec.ClusterNamespace,
 		clusterSummary.Spec.ClusterName, kustomizationRef.Name, clusterSummary.Spec.ClusterType)
 	if err != nil {
 		logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to instantiate name for %s: %v",
@@ -655,7 +692,7 @@ func getKustomizeValuesFrom(ctx context.Context, c client.Client, clusterSummary
 	dynamicValues = make(map[string]string)
 	staticValues = make(map[string]string)
 	for i := range valuesFrom {
-		namespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, c,
+		namespace, err := fastGetReferenceResourceNamespace(ctx, c,
 			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, valuesFrom[i].Namespace,
 			clusterSummary.Spec.ClusterType)
 		if err != nil {
@@ -664,7 +701,7 @@ func getKustomizeValuesFrom(ctx context.Context, c client.Client, clusterSummary
 			return nil, nil, err
 		}
 
-		name, err := libsveltostemplate.GetReferenceResourceName(ctx, c, clusterSummary.Spec.ClusterNamespace,
+		name, err := fastGetReferenceResourceName(ctx, c, clusterSummary.Spec.ClusterNamespace,
 			clusterSummary.Spec.ClusterName, valuesFrom[i].Name, clusterSummary.Spec.ClusterType)
 		if err != nil {
 			logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to instantiate name for %s %s/%s: %v",
@@ -846,47 +883,40 @@ func deployKustomizeRef(ctx context.Context, c client.Client, remoteRestConfig *
 		return nil, nil, err
 	}
 
-	// Read the existing kustomization.yaml file
-	kustFilePath := filepath.Join(dirPath, "kustomization.yaml")
-	kustData, err := os.ReadFile(kustFilePath)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to read kustomization.yaml: %w", err)
-	}
-
-	// Unmarshal the YAML into a map
-	var existingKust map[string]interface{}
-	if err := yaml.Unmarshal(kustData, &existingKust); err != nil {
-		return nil, nil, fmt.Errorf("failed to unmarshal kustomization.yaml: %w", err)
-	}
-
-	// Add the new components to the map
+	// Only read, modify, and rewrite kustomization.yaml when components need to be injected.
 	if len(instantiatedComponents) > 0 {
-		// The components field is a list, so we need to append to it
+		kustFilePath := filepath.Join(dirPath, "kustomization.yaml")
+		kustData, err := os.ReadFile(kustFilePath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to read kustomization.yaml: %w", err)
+		}
+
+		var existingKust map[string]interface{}
+		if err := yaml.Unmarshal(kustData, &existingKust); err != nil {
+			return nil, nil, fmt.Errorf("failed to unmarshal kustomization.yaml: %w", err)
+		}
+
 		if components, ok := existingKust["components"].([]interface{}); ok {
 			for _, comp := range instantiatedComponents {
 				components = append(components, comp)
 			}
 			existingKust["components"] = components
 		} else {
-			// If the field doesn't exist or is not a list, create a new list
-			var newComponents []interface{}
+			newComponents := make([]interface{}, 0, len(instantiatedComponents))
 			for _, comp := range instantiatedComponents {
 				newComponents = append(newComponents, comp)
 			}
 			existingKust["components"] = newComponents
 		}
-	}
 
-	// Marshal the modified map back to YAML
-	modifiedKustData, err := yaml.Marshal(&existingKust)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to marshal modified kustomization: %w", err)
-	}
+		modifiedKustData, err := yaml.Marshal(&existingKust)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to marshal modified kustomization: %w", err)
+		}
 
-	// Write the modified content back to the file
-	err = os.WriteFile(kustFilePath, modifiedKustData, permission0600)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to write modified kustomization.yaml: %w", err)
+		if err := os.WriteFile(kustFilePath, modifiedKustData, permission0600); err != nil {
+			return nil, nil, fmt.Errorf("failed to write modified kustomization.yaml: %w", err)
+		}
 	}
 
 	var resMap resmap.ResMap
@@ -918,13 +948,13 @@ func prepareFileSystem(ctx context.Context, c client.Client,
 		return prepareFileSystemWithSecret(ctx, c, kustomizationRef, clusterSummary, logger)
 	}
 
-	namespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, c, clusterSummary.Spec.ClusterNamespace,
+	namespace, err := fastGetReferenceResourceNamespace(ctx, c, clusterSummary.Spec.ClusterNamespace,
 		clusterSummary.Spec.ClusterName, kustomizationRef.Namespace, clusterSummary.Spec.ClusterType)
 	if err != nil {
 		return "", &configv1beta1.TemplateInstantiationError{Message: err.Error()}
 	}
 
-	name, err := libsveltostemplate.GetReferenceResourceName(ctx, c, clusterSummary.Spec.ClusterNamespace,
+	name, err := fastGetReferenceResourceName(ctx, c, clusterSummary.Spec.ClusterNamespace,
 		clusterSummary.Spec.ClusterName, kustomizationRef.Name, clusterSummary.Spec.ClusterType)
 	if err != nil {
 		return "", &configv1beta1.TemplateInstantiationError{Message: err.Error()}
@@ -990,13 +1020,13 @@ func prepareFileSystemWithConfigMap(ctx context.Context, c client.Client,
 	kustomizationRef *configv1beta1.KustomizationRef, clusterSummary *configv1beta1.ClusterSummary,
 	logger logr.Logger) (string, error) {
 
-	namespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, c, clusterSummary.Spec.ClusterNamespace,
+	namespace, err := fastGetReferenceResourceNamespace(ctx, c, clusterSummary.Spec.ClusterNamespace,
 		clusterSummary.Spec.ClusterName, kustomizationRef.Namespace, clusterSummary.Spec.ClusterType)
 	if err != nil {
 		return "", err
 	}
 
-	name, err := libsveltostemplate.GetReferenceResourceName(ctx, c, clusterSummary.Spec.ClusterNamespace,
+	name, err := fastGetReferenceResourceName(ctx, c, clusterSummary.Spec.ClusterNamespace,
 		clusterSummary.Spec.ClusterName, kustomizationRef.Name, clusterSummary.Spec.ClusterType)
 	if err != nil {
 		return "", err
@@ -1014,13 +1044,13 @@ func prepareFileSystemWithSecret(ctx context.Context, c client.Client,
 	kustomizationRef *configv1beta1.KustomizationRef, clusterSummary *configv1beta1.ClusterSummary,
 	logger logr.Logger) (string, error) {
 
-	namespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, c, clusterSummary.Spec.ClusterNamespace,
+	namespace, err := fastGetReferenceResourceNamespace(ctx, c, clusterSummary.Spec.ClusterNamespace,
 		clusterSummary.Spec.ClusterName, kustomizationRef.Namespace, clusterSummary.Spec.ClusterType)
 	if err != nil {
 		return "", err
 	}
 
-	name, err := libsveltostemplate.GetReferenceResourceName(ctx, c, clusterSummary.Spec.ClusterNamespace,
+	name, err := fastGetReferenceResourceName(ctx, c, clusterSummary.Spec.ClusterNamespace,
 		clusterSummary.Spec.ClusterName, kustomizationRef.Name, clusterSummary.Spec.ClusterType)
 	if err != nil {
 		return "", err
@@ -1221,7 +1251,11 @@ func deployKustomizeResources(ctx context.Context, c client.Client, remoteRestCo
 			dCtx.clusterSummary.Name, string(libsveltosv1beta1.FeatureKustomize), bundleResources, false, logger, setters...)
 	}
 
-	remoteClient, err := client.New(remoteRestConfig, client.Options{})
+	cacheEntry, err := k8scache.Default().Get(remoteRestConfig)
+	if err != nil {
+		return nil, nil, err
+	}
+	remoteClient, err := cacheEntry.GetControllerClient(getManagementClusterClient().Scheme())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1240,20 +1274,27 @@ func deployKustomizeResources(ctx context.Context, c client.Client, remoteRestCo
 func cleanKustomizeResources(ctx context.Context, isMgmtCluster bool, destRestConfig *rest.Config,
 	destClient client.Client, clusterSummary *configv1beta1.ClusterSummary,
 	resourceReports []libsveltosv1beta1.ResourceReport, logger logr.Logger) ([]libsveltosv1beta1.ResourceReport, error) {
+	return cleanKustomizeResourcesWithGVKs(ctx, isMgmtCluster, destRestConfig, destClient, clusterSummary,
+		getDeployedGroupVersionKinds(clusterSummary, libsveltosv1beta1.FeatureKustomize), resourceReports, logger)
+}
+
+func cleanKustomizeResourcesWithGVKs(ctx context.Context, isMgmtCluster bool, destRestConfig *rest.Config,
+	destClient client.Client, clusterSummary *configv1beta1.ClusterSummary,
+	gvks []schema.GroupVersionKind,
+	resourceReports []libsveltosv1beta1.ResourceReport, logger logr.Logger) ([]libsveltosv1beta1.ResourceReport, error) {
 
 	// This is a SveltosCluster in pull mode
 	if destRestConfig == nil {
 		return nil, nil
 	}
 
-	currentPolicies := make(map[string]libsveltosv1beta1.Resource, 0)
+	currentPolicies := make(map[string]libsveltosv1beta1.Resource, len(resourceReports))
 	for i := range resourceReports {
 		key := deployer.GetPolicyInfo(&resourceReports[i].Resource)
 		currentPolicies[key] = resourceReports[i].Resource
 	}
 	undeployed, err := undeployStaleResources(ctx, isMgmtCluster, destRestConfig, destClient,
-		libsveltosv1beta1.FeatureKustomize, clusterSummary,
-		getDeployedGroupVersionKinds(clusterSummary, libsveltosv1beta1.FeatureKustomize), currentPolicies, logger)
+		libsveltosv1beta1.FeatureKustomize, clusterSummary, gvks, currentPolicies, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -1461,19 +1502,26 @@ func extractTarGz(src, dest string) error {
 func instantiateResourceWithSubstituteValues(templateName string, resource []byte,
 	substituteValues map[string]string, useTxtFuncMap bool, logger logr.Logger) ([]byte, error) {
 
-	tmpl, err := template.New(templateName).Option("missingkey=error").Funcs(funcmap.SveltosSandboxedFuncMap(useTxtFuncMap)).
+	if !bytes.Contains(resource, []byte("{{")) {
+		return resource, nil
+	}
+
+	tmpl, err := template.New(templateName).Option("missingkey=error").Funcs(getBaseFuncMap(useTxtFuncMap)).
 		Parse(string(resource))
 	if err != nil {
 		return nil, err
 	}
 
 	var buffer bytes.Buffer
+	buffer.Grow(len(resource))
 
 	if err := tmpl.Execute(&buffer, substituteValues); err != nil {
 		return nil, fmt.Errorf("error executing template %q: %w", resource, err)
 	}
-	instantiatedValues := buffer.String()
+	instantiatedValues := buffer.Bytes()
 
-	logger.V(logs.LogDebug).Info(fmt.Sprintf("Values %q", instantiatedValues))
-	return []byte(instantiatedValues), nil
+	if logger.V(logs.LogDebug).Enabled() {
+		logger.V(logs.LogDebug).Info(fmt.Sprintf("Values %q", string(instantiatedValues)))
+	}
+	return instantiatedValues, nil
 }

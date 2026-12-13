@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
@@ -42,30 +43,27 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/restmapper"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
 	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
-	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	"github.com/projectsveltos/addon-controller/controllers/chartmanager"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
+	"github.com/projectsveltos/addon-controller/pkg/k8scache"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
 	"github.com/projectsveltos/libsveltos/lib/deployer"
-	"github.com/projectsveltos/libsveltos/lib/k8s_utils"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	"github.com/projectsveltos/libsveltos/lib/mgmtagent"
 	"github.com/projectsveltos/libsveltos/lib/patcher"
 	"github.com/projectsveltos/libsveltos/lib/pullmode"
 	"github.com/projectsveltos/libsveltos/lib/roles"
-	libsveltostemplate "github.com/projectsveltos/libsveltos/lib/template"
 )
 
 const (
@@ -545,36 +543,67 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 
 	conflictErrorMsg := ""
 	errorMsg := ""
-	reports = make([]libsveltosv1beta1.ResourceReport, 0)
+	reports = make([]libsveltosv1beta1.ResourceReport, 0, len(referencedUnstructured))
 	ctx, span := sveltosotel.StartSpan(ctx, "resources.deploy_unstructured",
 		attribute.Int("sveltos.resource_count", len(referencedUnstructured)),
 		attribute.String("sveltos.feature", string(featureID)),
 		attribute.Bool("sveltos.mgmt_cluster", deployingToMgmtCluster))
 	defer func() { sveltosotel.EndSpan(span, nil) }()
-	for i := range referencedUnstructured {
-		policy := referencedUnstructured[i]
 
+	// Pre-fetch cached dynamic client + mapper entry once for the entire batch.
+	cacheEntry, err := k8scache.Default().Get(destConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	ensuredNamespaces := make(map[string]struct{})
+	ensureNS := func(ns string) error {
+		if skipNamespaceCreation || ns == "" {
+			return nil
+		}
+		if _, ok := ensuredNamespaces[ns]; ok {
+			return nil
+		}
+		if err := deployer.CreateNamespace(ctx, destClient,
+			clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun, ns); err != nil {
+			return err
+		}
+		ensuredNamespaces[ns] = struct{}{}
+		return nil
+	}
+
+	type singleResult struct {
+		reports     []libsveltosv1beta1.ResourceReport
+		conflictMsg string
+		errMsg      string
+		fatalErr    error
+	}
+
+	applyOne := func(policy *unstructured.Unstructured, alreadyEnsuredNS bool) singleResult {
+		var res singleResult
 		errorPrefix := fmt.Sprintf("deploying resource %s %s/%s (deploy to management cluster: %v) failed",
 			policy.GetKind(), policy.GetNamespace(), policy.GetName(), deployingToMgmtCluster)
 
-		err := adjustNamespace(ctx, policy, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
-			clusterSummary.Spec.ClusterType, deployingToMgmtCluster, logger)
-		if err != nil {
+		if err := adjustNamespace(ctx, policy, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
+			clusterSummary.Spec.ClusterType, deployingToMgmtCluster, logger); err != nil {
 			if clusterSummary.Spec.ClusterProfileSpec.ContinueOnError {
-				errorMsg += fmt.Sprintf("%v", err)
-				continue
+				res.errMsg = fmt.Sprintf("%v", err)
+				return res
 			}
-			return nil, fmt.Errorf("%s: %w", errorPrefix, err)
+			res.fatalErr = fmt.Errorf("%s: %w", errorPrefix, err)
+			return res
 		}
 
 		if !isResourceNamespaceValid(profile, policy, deployingToMgmtCluster) {
 			msg := "profile can only deploy resource in same namespace in the management cluster"
-			return nil, &configv1beta1.NonRetriableError{Message: msg}
+			res.fatalErr = &configv1beta1.NonRetriableError{Message: msg}
+			return res
 		}
 
 		if !isResourceKindAllowedForLocalProfileDeploy(profile, policy, deployingToMgmtCluster) {
 			msg := fmt.Sprintf("profile cannot deploy resource kind %s to the management cluster", policy.GetKind())
-			return nil, &configv1beta1.NonRetriableError{Message: msg}
+			res.fatalErr = &configv1beta1.NonRetriableError{Message: msg}
+			return res
 		}
 
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("deploying resource %s %s/%s (deploy to management cluster: %v)",
@@ -583,18 +612,17 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 		resource, policyHash := deployer.GetResource(policy, deployer.HasIgnoreConfigurationDriftAnnotation(policy),
 			referencedObject, profile, profileTier, referenceTier, string(featureID), logger)
 
-		if !skipNamespaceCreation {
-			// If policy is namespaced, create namespace if not already existing
-			err = deployer.CreateNamespace(ctx, destClient, clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun,
-				policy.GetNamespace())
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", errorPrefix, err)
+		if !alreadyEnsuredNS {
+			if err := ensureNS(policy.GetNamespace()); err != nil {
+				res.fatalErr = fmt.Errorf("%s: %w", errorPrefix, err)
+				return res
 			}
 		}
 
-		dr, err := k8s_utils.GetDynamicResourceInterface(destConfig, policy.GroupVersionKind(), policy.GetNamespace())
+		dr, _, err := cacheEntry.DynamicResourceInterface(policy.GroupVersionKind(), policy.GetNamespace())
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", errorPrefix, err)
+			res.fatalErr = fmt.Errorf("%s: %w", errorPrefix, err)
+			return res
 		}
 
 		var resourceInfo *deployer.ResourceInfo
@@ -612,21 +640,20 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 		)
 		if err != nil {
 			var conflictErr *deployer.ConflictError
-			ok := errors.As(err, &conflictErr)
-			if ok {
+			if errors.As(err, &conflictErr) {
 				conflictResourceReport := deployer.GenerateConflictResourceReport(ctx, dr, resource)
 				if clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun {
-					reports = append(reports, *conflictResourceReport)
-					continue
-				} else {
-					conflictErrorMsg += conflictResourceReport.Message
-					if clusterSummary.Spec.ClusterProfileSpec.ContinueOnConflict {
-						continue
-					}
-					return reports, deployer.NewConflictError(conflictErrorMsg)
+					res.reports = append(res.reports, *conflictResourceReport)
+					return res
 				}
+				res.conflictMsg = conflictResourceReport.Message
+				if !clusterSummary.Spec.ClusterProfileSpec.ContinueOnConflict {
+					res.fatalErr = deployer.NewConflictError(conflictResourceReport.Message)
+				}
+				return res
 			}
-			return reports, fmt.Errorf("%s: %w", errorPrefix, err)
+			res.fatalErr = fmt.Errorf("%s: %w", errorPrefix, err)
+			return res
 		}
 
 		deployer.AddMetadata(policy, resourceInfo.GetResourceVersion(), profile,
@@ -634,14 +661,10 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 
 		addStaleResourceScopingAnnotations(policy, deployingToMgmtCluster, clusterSummary)
 
-		if requeue {
-			if clusterSummary.Spec.ClusterProfileSpec.SyncMode != configv1beta1.SyncModeDryRun {
-				// No action required. Even though ClusterProfile has higher priority, it is in DryRun
-				// mode. So what's already deployed stays as it is.
-				err = requeueAllOldOwners(ctx, resourceInfo, featureID, clusterSummary, logger)
-				if err != nil {
-					return reports, fmt.Errorf("%s: %w", errorPrefix, err)
-				}
+		if requeue && clusterSummary.Spec.ClusterProfileSpec.SyncMode != configv1beta1.SyncModeDryRun {
+			if err := requeueAllOldOwners(ctx, resourceInfo, featureID, clusterSummary, logger); err != nil {
+				res.fatalErr = fmt.Errorf("%s: %w", errorPrefix, err)
+				return res
 			}
 		}
 
@@ -658,18 +681,117 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 		)
 		if updatedPolicy != nil {
 			resource.LastAppliedTime = &metav1.Time{Time: time.Now()}
-			reports = append(reports, *deployer.GenerateResourceReport(policyHash, resourceInfo, updatedPolicy, resource))
+			res.reports = append(res.reports, *deployer.GenerateResourceReport(policyHash, resourceInfo, updatedPolicy, resource))
 		}
 
 		if err != nil {
 			logger.Error(err, fmt.Sprintf("failed to deploy resource %s %s/%s",
 				policy.GetKind(), policy.GetNamespace(), policy.GetName()))
-			reports = recordResourceApplyError(reports, clusterSummary.Spec.ClusterProfileSpec.SyncMode, resource, err)
+			res.reports = recordResourceApplyError(res.reports, clusterSummary.Spec.ClusterProfileSpec.SyncMode, resource, err)
 			if clusterSummary.Spec.ClusterProfileSpec.ContinueOnError {
-				errorMsg += fmt.Sprintf("%s: %v", errorPrefix, err)
-				continue
+				res.errMsg = fmt.Sprintf("%s: %v", errorPrefix, err)
+				return res
 			}
-			return reports, fmt.Errorf("%s: %w", errorPrefix, err)
+			res.fatalErr = fmt.Errorf("%s: %w", errorPrefix, err)
+			return res
+		}
+		return res
+	}
+
+	// Determine whether we can safely fan out non-CRD/non-Namespace resources concurrently:
+	// require >1 resource and no duplicate (GVK, namespace, name) keys in the parallel slice.
+	var seqList []*unstructured.Unstructured
+	var parList []*unstructured.Unstructured
+	for i := range referencedUnstructured {
+		p := referencedUnstructured[i]
+		kind := p.GetKind()
+		if kind == customResourceDefinitionKind || kind == namespaceKind {
+			seqList = append(seqList, p)
+		} else {
+			parList = append(parList, p)
+		}
+	}
+
+	if len(parList) > 1 {
+		seen := make(map[string]struct{}, len(parList))
+		hasDup := false
+		for _, p := range parList {
+			k := p.GroupVersionKind().String() + "/" + p.GetNamespace() + "/" + p.GetName()
+			if _, exists := seen[k]; exists {
+				hasDup = true
+				break
+			}
+			seen[k] = struct{}{}
+		}
+		if hasDup {
+			seqList = append(seqList, parList...)
+			parList = nil
+		}
+	} else {
+		seqList = append(seqList, parList...)
+		parList = nil
+	}
+
+	// Phase 1: apply CRDs & Namespaces (or small/duplicate batches) sequentially.
+	for _, p := range seqList {
+		res := applyOne(p, false)
+		reports = append(reports, res.reports...)
+		conflictErrorMsg += res.conflictMsg
+		errorMsg += res.errMsg
+		if res.fatalErr != nil {
+			if conflictErrorMsg != "" {
+				var ce *deployer.ConflictError
+				if errors.As(res.fatalErr, &ce) {
+					return reports, deployer.NewConflictError(conflictErrorMsg)
+				}
+			}
+			return reports, res.fatalErr
+		}
+	}
+
+	// Phase 2: pre-ensure unique namespaces once, then apply independent resources concurrently.
+	if len(parList) > 0 {
+		for _, p := range parList {
+			// Adjust namespace before ensuring unique namespaces so we know the final target namespace.
+			if err := adjustNamespace(ctx, p, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
+				clusterSummary.Spec.ClusterType, deployingToMgmtCluster, logger); err == nil {
+				if err := ensureNS(p.GetNamespace()); err != nil {
+					errorPrefix := fmt.Sprintf("deploying resource %s %s/%s (deploy to management cluster: %v) failed",
+						p.GetKind(), p.GetNamespace(), p.GetName(), deployingToMgmtCluster)
+					return reports, fmt.Errorf("%s: %w", errorPrefix, err)
+				}
+			}
+		}
+
+		const maxParallelApplies = 32
+		results := make([]singleResult, len(parList))
+		sem := make(chan struct{}, min(maxParallelApplies, len(parList)))
+		var wg sync.WaitGroup
+		for i, p := range parList {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(idx int, pol *unstructured.Unstructured) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				results[idx] = applyOne(pol, true)
+			}(i, p)
+		}
+		wg.Wait()
+
+		for i := range results {
+			res := &results[i]
+			reports = append(reports, res.reports...)
+			conflictErrorMsg += res.conflictMsg
+			errorMsg += res.errMsg
+			if res.fatalErr != nil {
+				if conflictErrorMsg != "" {
+					var ce *deployer.ConflictError
+					if errors.As(res.fatalErr, &ce) {
+						return reports, deployer.NewConflictError(conflictErrorMsg)
+					}
+				}
+				return reports, res.fatalErr
+			}
 		}
 	}
 
@@ -1192,7 +1314,7 @@ func getReferencedObject(ctx context.Context, controlClusterClient client.Client
 		return nil, err
 	}
 
-	namespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, getManagementClusterClient(),
+	namespace, err := fastGetReferenceResourceNamespace(ctx, getManagementClusterClient(),
 		clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, reference.Namespace,
 		clusterSummary.Spec.ClusterType)
 	if err != nil {
@@ -1202,7 +1324,7 @@ func getReferencedObject(ctx context.Context, controlClusterClient client.Client
 		return nil, &configv1beta1.TemplateInstantiationError{Message: msg}
 	}
 
-	name, err := libsveltostemplate.GetReferenceResourceName(ctx, getManagementClusterClient(),
+	name, err := fastGetReferenceResourceName(ctx, getManagementClusterClient(),
 		clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, reference.Name,
 		clusterSummary.Spec.ClusterType)
 	if err != nil {
@@ -1394,8 +1516,11 @@ func setupRemoteConfigAndClient(isMgmtCluster bool, remoteConfig *rest.Config, r
 				UserName: fmt.Sprintf("system:serviceaccount:%s:%s", adminNamespace, adminName),
 			}
 		}
-		// remoteClient is nil when nothing is deployed in the managed cluster (see skipRemoteAccess)
-		localClient, err := client.New(localConfig, client.Options{Scheme: getManagementClusterClient().Scheme()})
+		entry, err := k8scache.Default().Get(localConfig)
+		if err != nil {
+			return nil, nil, err
+		}
+		localClient, err := entry.GetControllerClient(getManagementClusterClient().Scheme())
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1414,20 +1539,29 @@ func processDeployedGVKs(ctx context.Context, isMgmtCluster bool, remoteConfig *
 	defer func() { sveltosotel.EndSpan(span, retErr) }()
 
 	undeployed := make([]libsveltosv1beta1.ResourceReport, 0)
+	if len(deployedGVKs) == 0 {
+		return undeployed, nil
+	}
 
 	localConfig, localClient, err := setupRemoteConfigAndClient(isMgmtCluster, remoteConfig, remoteClient, clusterSummary)
 	if err != nil {
 		return nil, err
 	}
 
-	dc := discovery.NewDiscoveryClientForConfigOrDie(localConfig)
-	groupResources, err := restmapper.GetAPIGroupResources(dc)
+	entry, err := k8scache.Default().Get(localConfig)
 	if err != nil {
 		return nil, err
 	}
-	mapper := restmapper.NewDiscoveryRESTMapper(groupResources)
+	mapper := entry.Mapper
 
-	d := dynamic.NewForConfigOrDie(remoteConfig)
+	var d = entry.Dynamic
+	if !isMgmtCluster && remoteConfig != localConfig {
+		remoteEntry, rErr := k8scache.Default().Get(remoteConfig)
+		if rErr != nil {
+			return nil, rErr
+		}
+		d = remoteEntry.Dynamic
+	}
 
 	labelSelector := metav1.LabelSelector{
 		MatchLabels: map[string]string{deployer.ReasonLabel: string(featureID)},
@@ -1452,24 +1586,31 @@ func processDeployedGVKs(ctx context.Context, isMgmtCluster bool, remoteConfig *
 		}
 	}
 
-	for i := range deployedGVKs {
-		// TODO: move this to separate method
-		logger.V(logs.LogDebug).Info(fmt.Sprintf("removing stale resources for GVK %s", deployedGVKs[i].String()))
-		mapping, err := mapper.RESTMapping(deployedGVKs[i].GroupKind(), deployedGVKs[i].Version)
+	leavePolicies := isLeavePolicies(clusterSummary, logger)
+	isDryRun := clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun
+
+	expectedDeploymentType := string(configv1beta1.DeploymentTypeRemote)
+	if isMgmtCluster {
+		expectedDeploymentType = string(configv1beta1.DeploymentTypeLocal)
+	}
+
+	processSingleGVK := func(gvk schema.GroupVersionKind) ([]libsveltosv1beta1.ResourceReport, error) {
+		logger.V(logs.LogDebug).Info(fmt.Sprintf("removing stale resources for GVK %s", gvk.String()))
+		mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 		if err != nil {
 			// if CRDs does not exist anymore, ignore error. No instances of
 			// such CRD can be left anyway.
 			if errors.Is(err, &meta.NoKindMatchError{}) {
 				logger.V(logs.LogDebug).Info(fmt.Sprintf("removing stale resources for GVK %s failed with NoKindMatchError",
-					deployedGVKs[i].String()))
-				continue
+					gvk.String()))
+				return nil, nil
 			}
 			return nil, err
 		}
 
 		resourceId := schema.GroupVersionResource{
-			Group:    deployedGVKs[i].Group,
-			Version:  deployedGVKs[i].Version,
+			Group:    gvk.Group,
+			Version:  gvk.Version,
 			Resource: mapping.Resource.Resource,
 		}
 
@@ -1479,60 +1620,229 @@ func processDeployedGVKs(ctx context.Context, isMgmtCluster bool, remoteConfig *
 			return nil, err
 		}
 
-		leavePolicies := isLeavePolicies(clusterSummary, logger)
-		isDryRun := clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun
-
-		expectedDeploymentType := string(configv1beta1.DeploymentTypeRemote)
-		if isMgmtCluster {
-			expectedDeploymentType = string(configv1beta1.DeploymentTypeLocal)
-		}
-
+		// Filter to items matching expectedDeploymentType before dispatching UndeployStaleResource.
+		candidates := make([]unstructured.Unstructured, 0, len(items))
 		for j := range items {
-			r := items[j]
-
-			// Protective signal, same reasoning as the cluster annotation check below:
-			// skip a resource here when it is explicitly annotated for the *other* deployment
-			// type (relevant when this ClusterSummary's remote cluster is the self-managed
-			// management cluster: the Local and Remote cleanup passes then scan the same
-			// physical cluster, and each pass's currentPolicies only reflects its own half of
-			// what was just deployed, so without this check each pass would consider the
-			// other's resources stale). A resource missing the annotation predates it being
-			// set on every deploy and must still fall through to the checks below.
-			if v, ok := r.GetAnnotations()[deploymentTypeAnnotation]; ok && v != expectedDeploymentType {
+			if v, ok := items[j].GetAnnotations()[deploymentTypeAnnotation]; ok && v != expectedDeploymentType {
 				continue
 			}
+			candidates = append(candidates, items[j])
+		}
 
-			// The management cluster pass only removes what was deployed there, via deploymentType:
-			// Local, for this managed cluster, so the resource must carry the cluster annotation of
-			// this managed cluster (or, if deployed by an older version, the clustersummary
-			// annotation). A resource without any of them was not deployed locally for this managed
-			// cluster: for instance, the management cluster can itself be a managed cluster of another
-			// Sveltos instance, which deployed resources owned by a (Cluster)Profile with the
-			// very same name. Those must never be removed here.
-			//
-			// The managed cluster pass is lenient: the annotation is only a protective signal.
-			// Skip a resource here when it is explicitly annotated for a *different* managed
-			// cluster (relevant when this ClusterSummary's remote cluster is the self-managed
-			// management cluster, and a ClusterSummary of another cluster deployed there via
-			// deploymentType: Local). A resource missing the annotations entirely predates them
-			// being set on every deploy, and must still fall through to the normal
-			// canDelete/isResourceOwner checks below, or upgraded ClusterSummaries would never
-			// detect their own pre-existing resources as stale again.
+		if len(candidates) == 0 {
+			return nil, nil
+		}
+
+		if len(candidates) == 1 {
+			r := candidates[0]
 			skipAnnotationKey, skipAnnotationValue := getClusterScopingAnnotation(&r, isMgmtCluster, clusterSummary)
-
 			rr, err := deployer.UndeployStaleResource(ctx, skipAnnotationKey, skipAnnotationValue, localClient,
 				profile, leavePolicies, isDryRun, r, currentPolicies, logger)
 			if err != nil {
 				return nil, err
 			}
-
 			if rr != nil {
-				undeployed = append(undeployed, *rr)
+				return []libsveltosv1beta1.ResourceReport{*rr}, nil
+			}
+			return nil, nil
+		}
+
+		// Fan out stale resource deletions concurrently (bounded to 16 goroutines) while
+		// preserving deterministic result order.
+		const maxParallelDeletes = 16
+		type delResult struct {
+			rr  *libsveltosv1beta1.ResourceReport
+			err error
+		}
+		results := make([]delResult, len(candidates))
+		sem := make(chan struct{}, min(maxParallelDeletes, len(candidates)))
+		var wg sync.WaitGroup
+		for j := range candidates {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(idx int, r unstructured.Unstructured) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				skipAnnotationKey, skipAnnotationValue := getClusterScopingAnnotation(&r, isMgmtCluster, clusterSummary)
+				rr, err := deployer.UndeployStaleResource(ctx, skipAnnotationKey, skipAnnotationValue, localClient,
+					profile, leavePolicies, isDryRun, r, currentPolicies, logger)
+				results[idx] = delResult{rr: rr, err: err}
+			}(j, candidates[j])
+		}
+		wg.Wait()
+
+		gvkUndeployed := make([]libsveltosv1beta1.ResourceReport, 0)
+		for j := range results {
+			if results[j].err != nil {
+				return nil, results[j].err
+			}
+			if results[j].rr != nil {
+				gvkUndeployed = append(gvkUndeployed, *results[j].rr)
 			}
 		}
+		return gvkUndeployed, nil
+	}
+
+	if len(deployedGVKs) == 1 {
+		gvkReports, err := processSingleGVK(deployedGVKs[0])
+		if err != nil {
+			return nil, err
+		}
+		undeployed = append(undeployed, gvkReports...)
+		return undeployed, nil
+	}
+
+	const maxParallelGVKs = 8
+	type gvkResult struct {
+		reports []libsveltosv1beta1.ResourceReport
+		err     error
+	}
+	gvkResults := make([]gvkResult, len(deployedGVKs))
+	gvkSem := make(chan struct{}, min(maxParallelGVKs, len(deployedGVKs)))
+	var gvkWG sync.WaitGroup
+	for i := range deployedGVKs {
+		gvkWG.Add(1)
+		gvkSem <- struct{}{}
+		go func(idx int, gvk schema.GroupVersionKind) {
+			defer gvkWG.Done()
+			defer func() { <-gvkSem }()
+			reps, err := processSingleGVK(gvk)
+			gvkResults[idx] = gvkResult{reports: reps, err: err}
+		}(i, deployedGVKs[i])
+	}
+	gvkWG.Wait()
+
+	for i := range gvkResults {
+		if gvkResults[i].err != nil {
+			return nil, gvkResults[i].err
+		}
+		undeployed = append(undeployed, gvkResults[i].reports...)
 	}
 
 	return undeployed, nil
+}
+
+// specHasLocalDeploymentType reports whether clusterSummary's spec currently targets
+// DeploymentTypeLocal for the given feature.
+func specHasLocalDeploymentType(clusterSummary *configv1beta1.ClusterSummary,
+	featureID libsveltosv1beta1.FeatureID) bool {
+
+	switch featureID {
+	case libsveltosv1beta1.FeatureResources:
+		for i := range clusterSummary.Spec.ClusterProfileSpec.PolicyRefs {
+			if clusterSummary.Spec.ClusterProfileSpec.PolicyRefs[i].DeploymentType == configv1beta1.DeploymentTypeLocal {
+				return true
+			}
+		}
+	case libsveltosv1beta1.FeatureKustomize:
+		for i := range clusterSummary.Spec.ClusterProfileSpec.KustomizationRefs {
+			if clusterSummary.Spec.ClusterProfileSpec.KustomizationRefs[i].DeploymentType == configv1beta1.DeploymentTypeLocal {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// getPrevDeployedResources reads the previously deployed Local and Remote resources recorded
+// in ClusterConfiguration for (clusterSummary, profileRef, featureID). Uses the cached client
+// so it incurs zero network RPCs. Returns found=false when ClusterConfiguration or the profile
+// entry does not exist (e.g. DryRun or unit tests without ClusterConfiguration).
+func getPrevDeployedResources(ctx context.Context, c client.Client,
+	clusterSummary *configv1beta1.ClusterSummary, profileRef *corev1.ObjectReference,
+	featureID libsveltosv1beta1.FeatureID,
+) (prevLocal, prevRemote []configv1beta1.DeployedResource, found bool) {
+
+	if c == nil || profileRef == nil {
+		return nil, nil, false
+	}
+
+	cc := &configv1beta1.ClusterConfiguration{}
+	ccName := getClusterConfigurationName(clusterSummary.Spec.ClusterName, clusterSummary.Spec.ClusterType)
+	if err := c.Get(ctx, types.NamespacedName{
+		Namespace: clusterSummary.Spec.ClusterNamespace,
+		Name:      ccName,
+	}, cc); err != nil {
+		return nil, nil, false
+	}
+
+	idx, err := configv1beta1.GetClusterConfigurationSectionIndex(cc, profileRef.Kind, profileRef.Name)
+	if err != nil {
+		return nil, nil, false
+	}
+
+	var features []configv1beta1.Feature
+	if profileRef.Kind == configv1beta1.ClusterProfileKind {
+		features = cc.Status.ClusterProfileResources[idx].Features
+	} else {
+		features = cc.Status.ProfileResources[idx].Features
+	}
+
+	for i := range features {
+		if features[i].FeatureID == featureID {
+			for j := range features[i].Resources {
+				res := features[i].Resources[j]
+				if res.DeploymentType == configv1beta1.DeploymentTypeLocal {
+					prevLocal = append(prevLocal, res)
+				} else {
+					prevRemote = append(prevRemote, res)
+				}
+			}
+			return prevLocal, prevRemote, true
+		}
+	}
+	return nil, nil, false
+}
+
+// allPrevResourcesStillDeployed returns true if every resource in prev is present in currentReports.
+func allPrevResourcesStillDeployed(prev []configv1beta1.DeployedResource,
+	currentReports []libsveltosv1beta1.ResourceReport) bool {
+
+	if len(prev) == 0 {
+		return true
+	}
+	current := make(map[string]struct{}, len(currentReports))
+	for i := range currentReports {
+		r := &currentReports[i].Resource
+		current[deployer.GetPolicyInfo(r)] = struct{}{}
+	}
+	for i := range prev {
+		p := &prev[i]
+		key := deployer.GetPolicyInfo(&libsveltosv1beta1.Resource{
+			Name:      p.Name,
+			Namespace: p.Namespace,
+			Group:     p.Group,
+			Kind:      p.Kind,
+			Version:   p.Version,
+		})
+		if _, ok := current[key]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// hasLocalDeployedResources reports whether any management-cluster (DeploymentTypeLocal)
+// resources could exist for this ClusterSummary and feature. When false, callers can safely
+// skip the management-cluster stale-resource LIST scan.
+func hasLocalDeployedResources(ctx context.Context, c client.Client,
+	clusterSummary *configv1beta1.ClusterSummary, profileRef *corev1.ObjectReference,
+	featureID libsveltosv1beta1.FeatureID, localReports []libsveltosv1beta1.ResourceReport) bool {
+
+	if len(localReports) > 0 {
+		return true
+	}
+	if clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun {
+		return true
+	}
+	if specHasLocalDeploymentType(clusterSummary, featureID) {
+		return true
+	}
+	prevLocal, _, found := getPrevDeployedResources(ctx, c, clusterSummary, profileRef, featureID)
+	if !found {
+		return true
+	}
+	return len(prevLocal) > 0
 }
 
 // listDeployedResources lists resources of resourceId matching listOptions. The dynamic client
@@ -1692,7 +2002,15 @@ func updateDeployedGroupVersionKind(ctx context.Context, clusterSummary *configv
 		}
 
 		// update status with list of GroupVersionKinds deployed in a Managed and Management Cluster
+		existingFDI := getFeatureDeploymentInfoForFeatureID(currentClusterSummary, featureID)
+		prevLen := -1
+		if existingFDI != nil {
+			prevLen = len(existingFDI.DeployedGroupVersionKind)
+		}
 		appendDeployedGroupVersionKinds(currentClusterSummary, gvks, featureID)
+		if existingFDI != nil && len(existingFDI.DeployedGroupVersionKind) == prevLen {
+			return nil
+		}
 
 		return getManagementClusterClient().Status().Update(ctx, currentClusterSummary)
 	})
@@ -2003,6 +2321,11 @@ func getTemplateResourceRefHash(ctx context.Context, clusterSummary *configv1bet
 func getPatchesHash(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
 	logger logr.Logger) (string, error) {
 
+	if len(clusterSummary.Spec.ClusterProfileSpec.Patches) == 0 &&
+		len(clusterSummary.Spec.ClusterProfileSpec.PatchesFrom) == 0 {
+		return "", nil
+	}
+
 	mgmtResources, err := collectTemplateResourceRefs(ctx, clusterSummary)
 	if err != nil {
 		logger.V(logs.LogInfo).Error(err, "failed to collect templateResourceRefs")
@@ -2288,7 +2611,7 @@ func getValuesFrom(ctx context.Context, c client.Client, clusterSummary *configv
 	valuesToUse = []string{}
 	for i := range valuesFrom {
 		vf := &valuesFrom[i]
-		namespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, c,
+		namespace, err := fastGetReferenceResourceNamespace(ctx, c,
 			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, vf.Namespace,
 			clusterSummary.Spec.ClusterType)
 		if err != nil {
@@ -2297,7 +2620,7 @@ func getValuesFrom(ctx context.Context, c client.Client, clusterSummary *configv
 			return nil, nil, err
 		}
 
-		name, err := libsveltostemplate.GetReferenceResourceName(ctx, c, clusterSummary.Spec.ClusterNamespace,
+		name, err := fastGetReferenceResourceName(ctx, c, clusterSummary.Spec.ClusterNamespace,
 			clusterSummary.Spec.ClusterName, vf.Name, clusterSummary.Spec.ClusterType)
 		if err != nil {
 			logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to instantiate name for %s %s/%s: %v",

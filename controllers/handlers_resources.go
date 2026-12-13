@@ -45,7 +45,6 @@ import (
 	"github.com/projectsveltos/libsveltos/lib/deployer"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	pullmode "github.com/projectsveltos/libsveltos/lib/pullmode"
-	libsveltostemplate "github.com/projectsveltos/libsveltos/lib/template"
 )
 
 func deployResources(ctx context.Context, c client.Client,
@@ -126,6 +125,13 @@ func postProcessDeployedResources(ctx context.Context, remoteRestConfig *rest.Co
 	c := getManagementClusterClient()
 	featureHandler := getHandlersForFeature(libsveltosv1beta1.FeatureResources)
 
+	// Snapshot previously deployed GVKs and feature status BEFORE updateDeployedGroupVersionKind
+	// adds newly deployed GVKs, so stale-resource cleanup only scans GVKs that could actually
+	// have pre-existing stale objects.
+	prevGVKs := getDeployedGroupVersionKinds(clusterSummary, libsveltosv1beta1.FeatureResources)
+	prevFeatureSummary := getFeatureSummaryForFeatureID(clusterSummary, libsveltosv1beta1.FeatureResources)
+	wasProvisioned := prevFeatureSummary != nil && prevFeatureSummary.Status == libsveltosv1beta1.FeatureStatusProvisioned
+
 	// Irrespective of error, update deployed gvks. Otherwise cleanup won't happen in case
 	var gvkErr error
 	clusterSummary, gvkErr = updateDeployedGroupVersionKind(ctx, clusterSummary, libsveltosv1beta1.FeatureResources,
@@ -137,6 +143,15 @@ func postProcessDeployedResources(ctx context.Context, remoteRestConfig *rest.Co
 	profileRef, err := configv1beta1.GetProfileRef(clusterSummary)
 	if err != nil {
 		return err
+	}
+
+	isDryRun := clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun
+	var (
+		prevLocal, prevRemote []configv1beta1.DeployedResource
+		hasPrevCC             bool
+	)
+	if !isPullMode && !isDryRun {
+		prevLocal, prevRemote, hasPrevCC = getPrevDeployedResources(ctx, c, clusterSummary, profileRef, libsveltosv1beta1.FeatureResources)
 	}
 
 	remoteDeployed := make([]libsveltosv1beta1.Resource, len(remoteResourceReports))
@@ -160,11 +175,10 @@ func postProcessDeployedResources(ctx context.Context, remoteRestConfig *rest.Co
 				configv1beta1.DeploymentTypeLocal)
 		}
 
-		isDrynRun := clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun
 		clean := !clusterSummary.DeletionTimestamp.IsZero()
 		// If SveltosCluster is in pull mode, once the agent has deployed the resources, as soon as the addon controller
 		// sees the status as provisioned, will update the ClusterConfiguration.
-		err = clusterops.UpdateClusterConfiguration(ctx, c, isDrynRun, clean, clusterSummary.Spec.ClusterNamespace,
+		err = clusterops.UpdateClusterConfiguration(ctx, c, isDryRun, clean, clusterSummary.Spec.ClusterNamespace,
 			clusterSummary.Spec.ClusterName, clusterSummary.Spec.ClusterType, profileRef, featureHandler.id, resourceDeployed,
 			nil)
 		if err != nil {
@@ -182,11 +196,30 @@ func postProcessDeployedResources(ctx context.Context, remoteRestConfig *rest.Co
 	// Agent in the managed cluster will take care of this for SveltosClusters in pull mode. We still need to
 	// clean stale resources deployed in the management cluster
 	var undeployed []libsveltosv1beta1.ResourceReport
-	_, undeployed, err = cleanStaleResources(ctx, clusterSummary, localResourceReports, remoteResourceReports, logger)
-	if err != nil {
-		return err
+	if len(prevGVKs) > 0 {
+		needLocalCleanup := len(localResourceReports) > 0 || isDryRun ||
+			specHasLocalDeploymentType(clusterSummary, libsveltosv1beta1.FeatureResources) ||
+			!hasPrevCC || len(prevLocal) > 0
+		if needLocalCleanup && !isDryRun && !isPullMode && wasProvisioned && hasPrevCC &&
+			allPrevResourcesStillDeployed(prevLocal, localResourceReports) {
+			needLocalCleanup = false
+		}
+
+		needRemoteCleanup := !isPullMode
+		if needRemoteCleanup && !isDryRun && wasProvisioned && hasPrevCC &&
+			allPrevResourcesStillDeployed(prevRemote, remoteResourceReports) {
+			needRemoteCleanup = false
+		}
+
+		if needLocalCleanup || needRemoteCleanup {
+			_, undeployed, err = cleanStaleResourcesWithOpts(ctx, clusterSummary, prevGVKs,
+				needLocalCleanup, needRemoteCleanup, localResourceReports, remoteResourceReports, logger)
+			if err != nil {
+				return err
+			}
+			remoteResourceReports = append(remoteResourceReports, undeployed...)
+		}
 	}
-	remoteResourceReports = append(remoteResourceReports, undeployed...)
 
 	err = handleWatchers(ctx, clusterSummary, localResourceReports, featureHandler)
 	if err != nil {
@@ -247,33 +280,48 @@ func cleanStaleResources(ctx context.Context, clusterSummary *configv1beta1.Clus
 	localResourceReports, remoteResourceReports []libsveltosv1beta1.ResourceReport, logger logr.Logger,
 ) (localUndeployed, remoteUndeployed []libsveltosv1beta1.ResourceReport, err error) {
 
-	// Only resources previously deployed by ClusterSummary are removed here. Even if profile is created by serviceAccount
-	// use cluster-admin account to do the removal
-	remoteClient, err := clustercache.GetManager().GetKubernetesClient(ctx, getManagementClusterClient(),
-		clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, "", "", clusterSummary.Spec.ClusterType,
-		logger)
-	if err != nil {
-		return nil, nil, err
+	gvks := getDeployedGroupVersionKinds(clusterSummary, libsveltosv1beta1.FeatureResources)
+	return cleanStaleResourcesWithOpts(ctx, clusterSummary, gvks, true, true,
+		localResourceReports, remoteResourceReports, logger)
+}
+
+func cleanStaleResourcesWithOpts(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
+	gvks []schema.GroupVersionKind, cleanLocal, cleanRemote bool,
+	localResourceReports, remoteResourceReports []libsveltosv1beta1.ResourceReport, logger logr.Logger,
+) (localUndeployed, remoteUndeployed []libsveltosv1beta1.ResourceReport, err error) {
+
+	if cleanLocal {
+		// Clean stale resources in the management cluster
+		localUndeployed, err = cleanPolicyRefResourcesWithGVKs(ctx, true, getManagementClusterConfig(),
+			getManagementClusterClient(), clusterSummary, gvks, localResourceReports, logger)
+		if err != nil {
+			return localUndeployed, nil, err
+		}
 	}
 
-	cacheMgr := clustercache.GetManager()
-	remoteRestConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, getManagementClusterClient(), clusterSummary.Spec.ClusterNamespace,
-		clusterSummary.Spec.ClusterName, "", "", clusterSummary.Spec.ClusterType, logger)
-	if err != nil {
-		return nil, nil, err
-	}
+	if cleanRemote {
+		// Only resources previously deployed by ClusterSummary are removed here. Even if profile is created by serviceAccount
+		// use cluster-admin account to do the removal
+		remoteClient, err := clustercache.GetManager().GetKubernetesClient(ctx, getManagementClusterClient(),
+			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, "", "", clusterSummary.Spec.ClusterType,
+			logger)
+		if err != nil {
+			return localUndeployed, nil, err
+		}
 
-	// Clean stale resources in the management cluster
-	localUndeployed, err = cleanPolicyRefResources(ctx, true, getManagementClusterConfig(), getManagementClusterClient(),
-		clusterSummary, localResourceReports, logger)
-	if err != nil {
-		return localUndeployed, nil, err
-	}
-	// Clean stale resources in the remote cluster
-	remoteUndeployed, err = cleanPolicyRefResources(ctx, false, remoteRestConfig, remoteClient, clusterSummary,
-		remoteResourceReports, logger)
-	if err != nil {
-		return localUndeployed, remoteUndeployed, err
+		cacheMgr := clustercache.GetManager()
+		remoteRestConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, getManagementClusterClient(), clusterSummary.Spec.ClusterNamespace,
+			clusterSummary.Spec.ClusterName, "", "", clusterSummary.Spec.ClusterType, logger)
+		if err != nil {
+			return localUndeployed, nil, err
+		}
+
+		// Clean stale resources in the remote cluster
+		remoteUndeployed, err = cleanPolicyRefResourcesWithGVKs(ctx, false, remoteRestConfig, remoteClient,
+			clusterSummary, gvks, remoteResourceReports, logger)
+		if err != nil {
+			return localUndeployed, remoteUndeployed, err
+		}
 	}
 
 	return localUndeployed, remoteUndeployed, nil
@@ -380,21 +428,29 @@ func cleanPolicyRefResources(ctx context.Context, isMgmtCluster bool, destRestCo
 	destClient client.Client, clusterSummary *configv1beta1.ClusterSummary,
 	resourceReports []libsveltosv1beta1.ResourceReport, logger logr.Logger,
 ) ([]libsveltosv1beta1.ResourceReport, error) {
+	return cleanPolicyRefResourcesWithGVKs(ctx, isMgmtCluster, destRestConfig, destClient, clusterSummary,
+		getDeployedGroupVersionKinds(clusterSummary, libsveltosv1beta1.FeatureResources), resourceReports, logger)
+}
+
+func cleanPolicyRefResourcesWithGVKs(ctx context.Context, isMgmtCluster bool, destRestConfig *rest.Config,
+	destClient client.Client, clusterSummary *configv1beta1.ClusterSummary,
+	gvks []schema.GroupVersionKind,
+	resourceReports []libsveltosv1beta1.ResourceReport, logger logr.Logger,
+) ([]libsveltosv1beta1.ResourceReport, error) {
 
 	// This is a SveltosCluster in pull mode
 	if destRestConfig == nil {
 		return nil, nil
 	}
 
-	currentPolicies := make(map[string]libsveltosv1beta1.Resource, 0)
+	currentPolicies := make(map[string]libsveltosv1beta1.Resource, len(resourceReports))
 	for i := range resourceReports {
 		key := deployer.GetPolicyInfo(&resourceReports[i].Resource)
 		currentPolicies[key] = resourceReports[i].Resource
 	}
 
 	undeployed, err := undeployStaleResources(ctx, isMgmtCluster, destRestConfig, destClient, libsveltosv1beta1.FeatureResources,
-		clusterSummary, getDeployedGroupVersionKinds(clusterSummary, libsveltosv1beta1.FeatureResources),
-		currentPolicies, logger)
+		clusterSummary, gvks, currentPolicies, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -426,10 +482,14 @@ func undeployResources(ctx context.Context, c client.Client,
 		return err
 	}
 
-	// Undeploy from management cluster
-	_, localUndeployErr := undeployStaleResources(ctx, true, getManagementClusterConfig(), c, libsveltosv1beta1.FeatureResources,
-		clusterSummary, getDeployedGroupVersionKinds(clusterSummary, libsveltosv1beta1.FeatureResources),
-		map[string]libsveltosv1beta1.Resource{}, logger)
+	// Undeploy from management cluster only if local resources were ever deployed.
+	var localUndeployErr error
+	profileRef, _ := configv1beta1.GetProfileRef(clusterSummary)
+	if hasLocalDeployedResources(ctx, c, clusterSummary, profileRef, libsveltosv1beta1.FeatureResources, nil) {
+		_, localUndeployErr = undeployStaleResources(ctx, true, getManagementClusterConfig(), c, libsveltosv1beta1.FeatureResources,
+			clusterSummary, getDeployedGroupVersionKinds(clusterSummary, libsveltosv1beta1.FeatureResources),
+			map[string]libsveltosv1beta1.Resource{}, logger)
+	}
 
 	if isPullMode {
 		err = pullModeUndeployResources(ctx, c, clusterSummary, libsveltosv1beta1.FeatureResources, logger)
@@ -760,7 +820,7 @@ func getInstantiatedPolicyRefInfo(ctx context.Context, c client.Client, clusterS
 			continue
 		}
 
-		namespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, c,
+		namespace, err := fastGetReferenceResourceNamespace(ctx, c,
 			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, reference.Namespace,
 			clusterSummary.Spec.ClusterType)
 		if err != nil {
@@ -770,7 +830,7 @@ func getInstantiatedPolicyRefInfo(ctx context.Context, c client.Client, clusterS
 			continue
 		}
 
-		name, err := libsveltostemplate.GetReferenceResourceName(ctx, c, clusterSummary.Spec.ClusterNamespace,
+		name, err := fastGetReferenceResourceName(ctx, c, clusterSummary.Spec.ClusterNamespace,
 			clusterSummary.Spec.ClusterName, reference.Name, clusterSummary.Spec.ClusterType)
 		if err != nil {
 			logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to instantiate name for %s %s/%s: %v",

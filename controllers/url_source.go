@@ -111,12 +111,12 @@ func fetchURL(ctx context.Context, rawURL string, opts remoteFetchOptions,
 
 	var caPool *x509.CertPool
 	if secretRef := opts.secretRef; secretRef != nil {
-		ns, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, getManagementClusterClient(),
+		ns, err := fastGetReferenceResourceNamespace(ctx, getManagementClusterClient(),
 			clusterNamespace, clusterName, secretRef.Namespace, clusterType)
 		if err != nil {
 			return nil, fmt.Errorf("failed to instantiate secret namespace for URL %s: %w", rawURL, err)
 		}
-		name, err := libsveltostemplate.GetReferenceResourceName(ctx, getManagementClusterClient(),
+		name, err := fastGetReferenceResourceName(ctx, getManagementClusterClient(),
 			clusterNamespace, clusterName, secretRef.Name, clusterType)
 		if err != nil {
 			return nil, fmt.Errorf("failed to instantiate secret name for URL %s: %w", rawURL, err)
@@ -252,12 +252,12 @@ func buildOCIAuthClient(ctx context.Context, rawURL, registryHost string, opts r
 
 	var caPool *x509.CertPool
 	if secretRef := opts.secretRef; secretRef != nil {
-		ns, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, getManagementClusterClient(),
+		ns, err := fastGetReferenceResourceNamespace(ctx, getManagementClusterClient(),
 			clusterNamespace, clusterName, secretRef.Namespace, clusterType)
 		if err != nil {
 			return nil, fmt.Errorf("failed to instantiate secret namespace for OCI %s: %w", rawURL, err)
 		}
-		name, err := libsveltostemplate.GetReferenceResourceName(ctx, getManagementClusterClient(),
+		name, err := fastGetReferenceResourceName(ctx, getManagementClusterClient(),
 			clusterNamespace, clusterName, secretRef.Name, clusterType)
 		if err != nil {
 			return nil, fmt.Errorf("failed to instantiate secret name for OCI %s: %w", rawURL, err)

@@ -49,6 +49,7 @@ import (
 	"github.com/hexops/gotextdiff/myers"
 	"github.com/hexops/gotextdiff/span"
 	"github.com/pkg/errors"
+	"golang.org/x/sync/singleflight"
 	"helm.sh/helm/v4/pkg/action"
 	chartbase "helm.sh/helm/v4/pkg/chart"
 	"helm.sh/helm/v4/pkg/chart/common"
@@ -83,9 +84,10 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
-	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	"github.com/projectsveltos/addon-controller/controllers/chartmanager"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
+	"github.com/projectsveltos/addon-controller/pkg/k8scache"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
@@ -94,7 +96,6 @@ import (
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	"github.com/projectsveltos/libsveltos/lib/patcher"
 	"github.com/projectsveltos/libsveltos/lib/pullmode"
-	libsveltostemplate "github.com/projectsveltos/libsveltos/lib/template"
 )
 
 var (
@@ -1153,7 +1154,7 @@ func getHelmChartHash(ctx context.Context, c client.Client, clusterSummary *conf
 			return "", err
 		}
 
-		namespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, c,
+		namespace, err := fastGetReferenceResourceNamespace(ctx, c,
 			clusterNamespace, clusterName, sourceRef.Namespace, clusterType)
 		if err != nil {
 			logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to instantiate namespace for %s: %v",
@@ -1162,7 +1163,7 @@ func getHelmChartHash(ctx context.Context, c client.Client, clusterSummary *conf
 			return config, nil
 		}
 
-		name, err := libsveltostemplate.GetReferenceResourceName(ctx, c,
+		name, err := fastGetReferenceResourceName(ctx, c,
 			clusterNamespace, clusterName, sourceRef.Name, clusterType)
 		if err != nil {
 			logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to instantiate name for %s: %v",
@@ -1813,7 +1814,7 @@ func createRegistryClientOptions(ctx context.Context, clusterSummary *configv1be
 	registryOptions.hostname = parsedURL.Host
 
 	if currentChart.RegistryCredentialsConfig.CredentialsSecretRef != nil {
-		credentialSecretNamespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, getManagementClusterClient(),
+		credentialSecretNamespace, err := fastGetReferenceResourceNamespace(ctx, getManagementClusterClient(),
 			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 			currentChart.RegistryCredentialsConfig.CredentialsSecretRef.Namespace, clusterSummary.Spec.ClusterType)
 		if err != nil {
@@ -1910,17 +1911,19 @@ func deployHelmChart(ctx context.Context, dCtx *deploymentContext,
 		return nil, nil, err
 	}
 	var report *configv1beta1.ReleaseReport
+	var deployedRelease *releasev1.Release
 	deployed := false
+	uninstalled := false
 
 	if shouldInstall(currentRelease, instantiatedChart) {
-		_, report, err = handleInstall(ctx, dCtx, instantiatedChart, kubeconfig,
+		deployedRelease, report, err = handleInstall(ctx, dCtx, instantiatedChart, kubeconfig,
 			registryOptions, false, false, logger)
 		if err != nil {
 			return nil, nil, err
 		}
 		deployed = true
 	} else if shouldUpgrade(ctx, currentRelease, instantiatedChart, dCtx, logger) {
-		_, report, err = handleUpgrade(ctx, dCtx, instantiatedChart, currentRelease, kubeconfig,
+		deployedRelease, report, err = handleUpgrade(ctx, dCtx, instantiatedChart, currentRelease, kubeconfig,
 			registryOptions, logger)
 		if err != nil {
 			return nil, nil, err
@@ -1932,6 +1935,7 @@ func deployHelmChart(ctx context.Context, dCtx *deploymentContext,
 			return nil, nil, err
 		}
 		report.ChartVersion = currentRelease.ChartVersion
+		uninstalled = true
 	} else if currentRelease == nil {
 		logger.V(logs.LogDebug).Info("no action for helm release")
 		report = &configv1beta1.ReleaseReport{
@@ -1958,6 +1962,17 @@ func deployHelmChart(ctx context.Context, dCtx *deploymentContext,
 		}
 	}
 
+	if uninstalled {
+		return nil, report, nil
+	}
+	if deployed && deployedRelease != nil &&
+		dCtx.clusterSummary.Spec.ClusterProfileSpec.SyncMode != configv1beta1.SyncModeDryRun {
+		return releaseToReleaseInfo(deployedRelease), report, nil
+	}
+	if !deployed {
+		return currentRelease, report, nil
+	}
+
 	currentRelease, err = getReleaseInfo(ctx, instantiatedChart.ReleaseName, instantiatedChart.ReleaseNamespace,
 		kubeconfig, registryOptions, getEnableClientCacheValue(instantiatedChart.Options))
 	if err != nil && !errors.Is(err, driver.ErrReleaseNotFound) {
@@ -1967,23 +1982,16 @@ func deployHelmChart(ctx context.Context, dCtx *deploymentContext,
 	return currentRelease, report, nil
 }
 
+var repoDownloadSF singleflight.Group
+
 // repoAddOrUpdate adds/updates repo with given name and url
 func repoAddOrUpdate(settings *cli.EnvSettings, name, repoURL string, registryOptions *registryClientOptions,
 	logger logr.Logger) error {
 
 	logger = logger.WithValues("repoURL", repoURL, "repoName", name)
 
-	entry := &repo.Entry{Name: name, URL: repoURL, Username: registryOptions.username, Password: registryOptions.password,
-		InsecureSkipTLSVerify: registryOptions.skipTLSVerify}
-	chartRepo, err := repo.NewChartRepository(entry, getter.All(settings))
-	if err != nil {
-		return err
-	}
-
-	chartRepo.CachePath = settings.RepositoryCache
-
 	storageMu.Lock()
-	has := storage.Has(entry.Name)
+	has := storage.Has(name)
 	storageMu.Unlock()
 
 	if has {
@@ -1991,37 +1999,52 @@ func repoAddOrUpdate(settings *cli.EnvSettings, name, repoURL string, registryOp
 		return nil
 	}
 
-	if !registry.IsOCI(entry.URL) {
-		logger.V(logs.LogInfo).Info("non OCI. Download index file.")
-		type downloadResult struct{ err error }
-		done := make(chan downloadResult, 1)
-		go func() {
-			_, e := chartRepo.DownloadIndexFile()
-			done <- downloadResult{e}
-		}()
-		const indexDownloadTimeout = 90 * time.Second
-		select {
-		case r := <-done:
-			if r.err != nil {
-				logger.V(logs.LogDebug).Info(
-					fmt.Sprintf("Failed to download repository index: %v", r.err))
-				return r.err
-			}
-		case <-time.After(indexDownloadTimeout):
-			return fmt.Errorf("timed out downloading index for repository %s", repoURL)
+	sfKey := name + "|" + repoURL
+	_, err, _ := repoDownloadSF.Do(sfKey, func() (any, error) {
+		storageMu.Lock()
+		if storage.Has(name) {
+			storageMu.Unlock()
+			return nil, nil
 		}
-	}
+		storageMu.Unlock()
 
-	storageMu.Lock()
-	storage.Update(entry)
-	const permissions = 0o644
-	err = storage.WriteFile(settings.RepositoryConfig, permissions)
-	storageMu.Unlock()
-	if err != nil {
-		return err
-	}
+		entry := &repo.Entry{Name: name, URL: repoURL, Username: registryOptions.username, Password: registryOptions.password,
+			InsecureSkipTLSVerify: registryOptions.skipTLSVerify}
+		chartRepo, err := repo.NewChartRepository(entry, getter.All(settings))
+		if err != nil {
+			return nil, err
+		}
+		chartRepo.CachePath = settings.RepositoryCache
 
-	return nil
+		if !registry.IsOCI(entry.URL) {
+			logger.V(logs.LogInfo).Info("non OCI. Download index file.")
+			type downloadResult struct{ err error }
+			done := make(chan downloadResult, 1)
+			go func() {
+				_, e := chartRepo.DownloadIndexFile()
+				done <- downloadResult{e}
+			}()
+			const indexDownloadTimeout = 90 * time.Second
+			select {
+			case r := <-done:
+				if r.err != nil {
+					logger.V(logs.LogDebug).Info(
+						fmt.Sprintf("Failed to download repository index: %v", r.err))
+					return nil, r.err
+				}
+			case <-time.After(indexDownloadTimeout):
+				return nil, fmt.Errorf("timed out downloading index for repository %s", repoURL)
+			}
+		}
+
+		storageMu.Lock()
+		storage.Update(entry)
+		const permissions = 0o644
+		err = storage.WriteFile(settings.RepositoryConfig, permissions)
+		storageMu.Unlock()
+		return nil, err
+	})
+	return err
 }
 
 func getChartVersion(requestedChart *configv1beta1.HelmChart, chartRequested chartbase.Charter) string {
@@ -2222,11 +2245,10 @@ func locateLoadAndValidateChart(chartName string, settings *cli.EnvSettings, req
 		if err != nil {
 			return nil, err
 		}
-	}
-
-	// Reload the chart with the updated Chart.lock file.
-	if chartRequested, err = chartloader.Load(cp); err != nil {
-		return nil, fmt.Errorf("%w: failed reloading chart after repo update", err)
+		// Reload the chart with the updated Chart.lock file.
+		if chartRequested, err = chartloader.Load(cp); err != nil {
+			return nil, fmt.Errorf("%w: failed reloading chart after repo update", err)
+		}
 	}
 
 	return chartRequested, nil
@@ -2797,8 +2819,12 @@ func getCRDResourceInterface(ctx context.Context, kubeconfig string) (dynamic.Re
 		}
 	}
 
-	return k8s_utils.GetDynamicResourceInterface(destConfig,
-		apiextensionsv1.SchemeGroupVersion.WithKind(customResourceDefinitionKind), "")
+	dynClient, err := k8scache.GetDynamicClient(destConfig)
+	if err != nil {
+		return nil, err
+	}
+	crdGVR := apiextensionsv1.SchemeGroupVersion.WithResource("customresourcedefinitions")
+	return dynClient.Resource(crdGVR), nil
 }
 
 // prepareCRDsForInstall installs the CRDs of the chart ahead of the Helm release, honoring the
@@ -3161,11 +3187,17 @@ func getReleaseInfo(ctx context.Context, releaseName, releaseNamespace, kubeconf
 		return nil, err
 	}
 
+	return releaseToReleaseInfo(currentRelease), nil
+}
+
+func releaseToReleaseInfo(currentRelease *releasev1.Release) *releaseInfo {
 	// Coalesce chart defaults with user-supplied Config so FullValues represents
 	// everything the chart is actually running with.
 	fullValues := make(map[string]interface{})
-	for k, v := range currentRelease.Chart.Values {
-		fullValues[k] = v
+	if currentRelease.Chart != nil {
+		for k, v := range currentRelease.Chart.Values {
+			fullValues[k] = v
+		}
 	}
 	if err := mergo.Merge(&fullValues, currentRelease.Config, mergo.WithOverride); err != nil {
 		fullValues = currentRelease.Config
@@ -3176,13 +3208,17 @@ func getReleaseInfo(ctx context.Context, releaseName, releaseNamespace, kubeconf
 		ReleaseNamespace: currentRelease.Namespace,
 		Revision:         strconv.Itoa(currentRelease.Version),
 		Status:           currentRelease.Info.Status.String(),
-		Chart:            currentRelease.Chart.Metadata.Name,
-		ChartVersion:     currentRelease.Chart.Metadata.Version,
-		AppVersion:       currentRelease.Chart.AppVersion(),
 		ReleaseLabels:    currentRelease.Labels,
-		Icon:             currentRelease.Chart.Metadata.Icon,
 		Values:           currentRelease.Config,
 		FullValues:       fullValues,
+	}
+	if currentRelease.Chart != nil {
+		element.AppVersion = currentRelease.Chart.AppVersion()
+		if currentRelease.Chart.Metadata != nil {
+			element.Chart = currentRelease.Chart.Metadata.Name
+			element.ChartVersion = currentRelease.Chart.Metadata.Version
+			element.Icon = currentRelease.Chart.Metadata.Icon
+		}
 	}
 
 	var t metav1.Time
@@ -3191,7 +3227,7 @@ func getReleaseInfo(ctx context.Context, releaseName, releaseNamespace, kubeconf
 	}
 	element.Updated = t
 
-	return element, nil
+	return element
 }
 
 func recoverRelease(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
@@ -5176,7 +5212,7 @@ func setResolvedHelmChartIdentity(ctx context.Context, c client.Client, clusterS
 		// clusterSummary is in scope, so a later, cluster-agnostic checker never needs to
 		// repeat this resolution.
 		secretRef := requestedChart.RegistryCredentialsConfig.CredentialsSecretRef
-		resolvedNamespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, c,
+		resolvedNamespace, err := fastGetReferenceResourceNamespace(ctx, c,
 			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 			secretRef.Namespace, clusterSummary.Spec.ClusterType)
 		if err != nil {
@@ -5267,7 +5303,7 @@ func createFileWithCredentials(ctx context.Context, c client.Client, clusterSumm
 		return "", nil
 	}
 	credSecretRef := requestedChart.RegistryCredentialsConfig.CredentialsSecretRef
-	namespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, c,
+	namespace, err := fastGetReferenceResourceNamespace(ctx, c,
 		clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 		requestedChart.RegistryCredentialsConfig.CredentialsSecretRef.Namespace, clusterSummary.Spec.ClusterType)
 	if err != nil {
@@ -5323,7 +5359,7 @@ func createFileWithCA(ctx context.Context, c client.Client, clusterSummary *conf
 		return "", nil
 	}
 
-	namespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, c,
+	namespace, err := fastGetReferenceResourceNamespace(ctx, c,
 		clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 		requestedChart.RegistryCredentialsConfig.CASecretRef.Namespace, clusterSummary.Spec.ClusterType)
 	if err != nil {
@@ -5464,13 +5500,13 @@ func getHelmChartAndRepoName(ctx context.Context, clusterSummary *configv1beta1.
 			return "", "", "", fmt.Errorf("flux Source %v not found", sourceRef)
 		}
 
-		namespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, getManagementClusterClient(),
+		namespace, err := fastGetReferenceResourceNamespace(ctx, getManagementClusterClient(),
 			clusterNamespace, clusterName, sourceRef.Namespace, clusterType)
 		if err != nil {
 			return "", "", "", fmt.Errorf("failed to instantiate namespace: %w", err)
 		}
 
-		name, err := libsveltostemplate.GetReferenceResourceName(ctx, getManagementClusterClient(),
+		name, err := fastGetReferenceResourceName(ctx, getManagementClusterClient(),
 			clusterNamespace, clusterName, sourceRef.Name, clusterType)
 		if err != nil {
 			return "", "", "", fmt.Errorf("failed to instantiate name: %w", err)
@@ -5719,41 +5755,19 @@ func valuesDiff(from, to map[string]interface{}) (string, error) {
 		to = map[string]interface{}{}
 	}
 
-	fromTempFile, err := os.CreateTemp("", "from-temp-file-")
-	if err != nil {
+	var fromBuf, toBuf bytes.Buffer
+	if err := printMap(from, &fromBuf); err != nil {
 		return "", err
 	}
-	defer os.Remove(fromTempFile.Name()) // Clean up the file after use
-	fromWriter := io.Writer(fromTempFile)
-	err = printMap(from, fromWriter)
-	if err != nil {
+	if err := printMap(to, &toBuf); err != nil {
 		return "", err
 	}
 
-	toTempFile, err := os.CreateTemp("", "to-temp-file-")
-	if err != nil {
-		return "", err
-	}
-	defer os.Remove(toTempFile.Name()) // Clean up the file after use
-	toWriter := io.Writer(toTempFile)
-	err = printMap(to, toWriter)
-	if err != nil {
-		return "", err
-	}
+	fromStr := fromBuf.String()
+	toStr := toBuf.String()
+	edits := myers.ComputeEdits(span.URIFromPath("helm values"), fromStr, toStr)
 
-	fromContent, err := os.ReadFile(fromTempFile.Name())
-	if err != nil {
-		return "", err
-	}
-
-	toContent, err := os.ReadFile(toTempFile.Name())
-	if err != nil {
-		return "", err
-	}
-
-	edits := myers.ComputeEdits(span.URIFromPath("helm values"), string(fromContent), string(toContent))
-
-	diff := fmt.Sprint(gotextdiff.ToUnified("deployed values", "proposed values", string(fromContent), edits))
+	diff := fmt.Sprint(gotextdiff.ToUnified("deployed values", "proposed values", fromStr, edits))
 
 	return diff, nil
 }

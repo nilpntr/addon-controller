@@ -81,7 +81,7 @@ func validateDeleteChecks(ctx context.Context, clusterSummary *configv1beta1.Clu
 	}
 
 	err = clusterops.ValidateHealthPolicies(ctx, referenceClient, clusterSummary, getSveltosNamespace(),
-		remoteRestConfig, clusterSummary.Spec.ClusterProfileSpec.PreDeleteChecks, featureID, true, logger)
+		remoteRestConfig, deleteChecks, featureID, true, logger)
 	if err != nil {
 		logger.V(logs.LogDebug).Error(err, "delete check failed")
 		return err
