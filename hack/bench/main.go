@@ -85,13 +85,14 @@ type BenchReport struct {
 }
 
 var (
-	kubeconfigPath = flag.String("kubeconfig", "/etc/rancher/k3s/k3s.yaml", "path to kubeconfig")
+	kubeconfigPath = flag.String("kubeconfig-path", "/etc/rancher/k3s/k3s.yaml", "path to kubeconfig")
 	benchNS        = flag.String("namespace", "sveltos-bench", "isolated namespace for benchmark objects")
 	label          = flag.String("label", "baseline", "benchmark run label")
 	traceFile      = flag.String("trace-file", "", "path to OTel NDJSON trace file produced by addon-controller")
 	reportFile     = flag.String("report-file", "", "path to write JSON benchmark report")
 	numClusters    = flag.Int("clusters", 20, "number of SveltosClusters for fan-out benchmarks")
 	timeout        = flag.Duration("timeout", 180*time.Second, "per-benchmark timeout")
+	onlyFilter     = flag.String("only", "", "optional comma-separated list of benchmark names to run")
 )
 
 func main() {
@@ -142,7 +143,23 @@ func main() {
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
 	}
 
+	allowed := map[string]bool{}
+	if *onlyFilter != "" {
+		for _, part := range strings.Split(*onlyFilter, ",") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				allowed[part] = true
+			}
+		}
+	}
+	shouldRun := func(name string) bool {
+		return len(allowed) == 0 || allowed[name]
+	}
+
 	run := func(name string, items int, fn func(context.Context) error) {
+		if !shouldRun(name) {
+			return
+		}
 		fmt.Printf("\n=== [%s] Running benchmark: %s ===\n", *label, name)
 		bCtx, cancel := context.WithTimeout(ctx, *timeout)
 		defer cancel()
@@ -203,29 +220,37 @@ func main() {
 	run("maxupdate_wave_10_clusters", waveClusters, func(bCtx context.Context) error {
 		return benchMaxUpdateWave(bCtx, c, *benchNS, "bench-wave", waveClusters, 2)
 	})
-	must(deleteProfileAndWait(ctx, c, "bench-wave", *benchNS))
+	if shouldRun("maxupdate_wave_10_clusters") {
+		must(deleteProfileAndWait(ctx, c, "bench-wave", *benchNS))
+	}
 
 	// 7. DependsOn 3-tier chain (C -> B -> A with AutoDeployDependencies)
 	run("dependson_3_tier_chain", 3, func(bCtx context.Context) error {
 		return benchDependsOnChain(bCtx, c, *benchNS, "cluster-0")
 	})
-	must(deleteProfileAndWait(ctx, c, "bench-chain-c", *benchNS))
-	must(deleteProfileAndWait(ctx, c, "bench-chain-b", *benchNS))
-	must(deleteProfileAndWait(ctx, c, "bench-chain-a", *benchNS))
+	if shouldRun("dependson_3_tier_chain") {
+		must(deleteProfileAndWait(ctx, c, "bench-chain-c", *benchNS))
+		must(deleteProfileAndWait(ctx, c, "bench-chain-b", *benchNS))
+		must(deleteProfileAndWait(ctx, c, "bench-chain-a", *benchNS))
+	}
 
 	// 8. Lua + TemplateResourceRefs + Go template across 10 clusters
 	luaClusters := min(*numClusters, 10)
 	run("lua_and_templates_10_clusters", luaClusters*5, func(bCtx context.Context) error {
 		return benchLuaAndTemplates(bCtx, c, *benchNS, "bench-lua", luaClusters)
 	})
-	must(deleteProfileAndWait(ctx, c, "bench-lua", *benchNS))
+	if shouldRun("lua_and_templates_10_clusters") {
+		must(deleteProfileAndWait(ctx, c, "bench-lua", *benchNS))
+	}
 
 	// 9. Kustomize overlay across 10 clusters
 	kustClusters := min(*numClusters, 10)
 	run("kustomize_10_clusters", kustClusters*3, func(bCtx context.Context) error {
 		return benchKustomize(bCtx, c, *benchNS, "bench-kust", kustClusters)
 	})
-	must(deleteProfileAndWait(ctx, c, "bench-kust", *benchNS))
+	if shouldRun("kustomize_10_clusters") {
+		must(deleteProfileAndWait(ctx, c, "bench-kust", *benchNS))
+	}
 
 	// 10. Real Helm chart install -> upgrade -> uninstall
 	run("helm_install", 1, func(bCtx context.Context) error {
@@ -242,14 +267,18 @@ func main() {
 	run("health_check_lua_30_resources", 30, func(bCtx context.Context) error {
 		return benchLuaHealthCheck(bCtx, c, *benchNS, "bench-health", "cluster-0", 30)
 	})
-	must(deleteProfileAndWait(ctx, c, "bench-health", *benchNS))
+	if shouldRun("health_check_lua_30_resources") {
+		must(deleteProfileAndWait(ctx, c, "bench-health", *benchNS))
+	}
 
 	// 12. Multi-profile fleet churn (10 profiles across clusters)
 	run("multi_profile_10x5", 50, func(bCtx context.Context) error {
 		return benchMultiProfileChurn(bCtx, c, *benchNS, 10, min(*numClusters, 5))
 	})
-	for i := 0; i < 10; i++ {
-		_ = deleteProfileAndWait(ctx, c, fmt.Sprintf("bench-mp-%d", i), *benchNS)
+	if shouldRun("multi_profile_10x5") {
+		for i := 0; i < 10; i++ {
+			_ = deleteProfileAndWait(ctx, c, fmt.Sprintf("bench-mp-%d", i), *benchNS)
+		}
 	}
 
 	report.TotalDurationMs = float64(time.Since(suiteStart).Nanoseconds()) / 1e6
@@ -771,9 +800,9 @@ resources:
 - cm2.yaml
 - cm3.yaml
 `,
-		"cm1.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: kust-cm-1\ndata:\n  val: \"one\"\n",
-		"cm2.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: kust-cm-2\ndata:\n  val: \"two\"\n",
-		"cm3.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: kust-cm-3\ndata:\n  val: \"three\"\n",
+		"cm1.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: kust-cm-1\n  namespace: \"{{ .TARGET_NS }}\"\ndata:\n  val: \"one\"\n",
+		"cm2.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: kust-cm-2\n  namespace: \"{{ .TARGET_NS }}\"\ndata:\n  val: \"two\"\n",
+		"cm3.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: kust-cm-3\n  namespace: \"{{ .TARGET_NS }}\"\ndata:\n  val: \"three\"\n",
 	})
 	if err != nil {
 		return err
@@ -781,7 +810,7 @@ resources:
 
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: profileName + "-src", Namespace: ns},
-		BinaryData: map[string][]byte{"overlay.tar.gz": tarBytes},
+		BinaryData: map[string][]byte{"kustomize.tar.gz": tarBytes},
 	}
 	if err := upsert(ctx, c, cm, func(existing client.Object) {
 		existing.(*corev1.ConfigMap).BinaryData = cm.BinaryData
@@ -800,11 +829,13 @@ resources:
 			SyncMode: configv1beta1.SyncModeContinuous,
 			KustomizationRefs: []configv1beta1.KustomizationRef{
 				{
-					Kind:            string(libsveltosv1beta1.ConfigMapReferencedResourceKind),
-					Namespace:       ns,
-					Name:            cm.Name,
-					Path:            ".",
-					TargetNamespace: `{{ index .Cluster.metadata.labels "target-ns" }}`,
+					Kind:      string(libsveltosv1beta1.ConfigMapReferencedResourceKind),
+					Namespace: ns,
+					Name:      cm.Name,
+					Path:      ".",
+					Values: map[string]string{
+						"TARGET_NS": `{{ index .Cluster.metadata.labels "target-ns" }}`,
+					},
 				},
 			},
 		},
@@ -871,7 +902,24 @@ func benchHelmUpgrade(ctx context.Context, c client.Client, ns, profileName, clu
 
 func benchLuaHealthCheck(ctx context.Context, c client.Client, ns, profileName, clusterName string, count int) error {
 	targetNS := ns + "-t-0"
-	cm := buildPolicyConfigMap(ns, profileName+"-src", targetNS, profileName, count, "healthy")
+	data := make(map[string]string, count)
+	for i := 0; i < count; i++ {
+		data[fmt.Sprintf("cm-%03d.yaml", i)] = fmt.Sprintf(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: %s-%03d
+  namespace: %s
+  labels:
+    bench-health: "true"
+data:
+  val: "healthy"
+  idx: "%d"
+`, profileName, i, targetNS, i)
+	}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: profileName + "-src", Namespace: ns},
+		Data:       data,
+	}
 	if err := upsert(ctx, c, cm, func(existing client.Object) {
 		existing.(*corev1.ConfigMap).Data = cm.Data
 	}); err != nil {
@@ -915,7 +963,10 @@ end`
 					Version:   "v1",
 					Kind:      "ConfigMap",
 					Namespace: targetNS,
-					Script:    healthScript,
+					LabelFilters: []libsveltosv1beta1.LabelFilter{
+						{Key: "bench-health", Operation: libsveltosv1beta1.OperationEqual, Value: "true"},
+					},
+					Script: healthScript,
 				},
 			},
 		},
