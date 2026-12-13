@@ -24,7 +24,6 @@ import (
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sigs.k8s.io/cluster-api/util/patch"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
@@ -48,11 +47,6 @@ func NewProfileScope(params ProfileScopeParams) (*ProfileScope, error) {
 		return nil, errors.New("failed to generate new scope from nil Profile")
 	}
 
-	helper, err := patch.NewHelper(params.Profile, params.Client)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to init patch helper")
-	}
-
 	if params.Profile.GetObjectKind().GroupVersionKind().Kind != configv1beta1.ClusterProfileKind &&
 		params.Profile.GetObjectKind().GroupVersionKind().Kind != configv1beta1.ProfileKind {
 
@@ -64,7 +58,7 @@ func NewProfileScope(params ProfileScopeParams) (*ProfileScope, error) {
 		Logger:         params.Logger,
 		client:         params.Client,
 		Profile:        params.Profile,
-		patchHelper:    helper,
+		patchHelper:    newFastPatcher(params.Profile, params.Client),
 		controllerName: params.ControllerName,
 	}, nil
 }
@@ -73,7 +67,7 @@ func NewProfileScope(params ProfileScopeParams) (*ProfileScope, error) {
 type ProfileScope struct {
 	logr.Logger
 	client         client.Client
-	patchHelper    *patch.Helper
+	patchHelper    *fastPatcher
 	Profile        client.Object
 	controllerName string
 }

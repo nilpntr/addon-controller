@@ -21,14 +21,21 @@ import (
 	"fmt"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	"github.com/projectsveltos/addon-controller/pkg/k8scache"
 	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
-	"github.com/projectsveltos/libsveltos/lib/k8s_utils"
+	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	libsveltostemplate "github.com/projectsveltos/libsveltos/lib/template"
 )
 
@@ -36,6 +43,12 @@ import (
 func getTemplateResourceNamespace(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
 	ref *configv1beta1.TemplateResourceRef) (string, error) {
 
+	if ref.Resource.Namespace == "" {
+		return clusterSummary.Spec.ClusterNamespace, nil
+	}
+	if !strings.Contains(ref.Resource.Namespace, "{{") {
+		return ref.Resource.Namespace, nil
+	}
 	return libsveltostemplate.GetReferenceResourceNamespace(ctx, getManagementClusterClient(),
 		clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, ref.Resource.Namespace,
 		clusterSummary.Spec.ClusterType)
@@ -46,6 +59,9 @@ func getTemplateResourceNamespace(ctx context.Context, clusterSummary *configv1b
 func getTemplateResourceName(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
 	ref *configv1beta1.TemplateResourceRef) (string, error) {
 
+	if !strings.Contains(ref.Resource.Name, "{{") {
+		return ref.Resource.Name, nil
+	}
 	return libsveltostemplate.GetReferenceResourceName(ctx, getManagementClusterClient(),
 		clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, ref.Resource.Name,
 		clusterSummary.Spec.ClusterType)
@@ -68,16 +84,23 @@ func collectTemplateResourceRefs(ctx context.Context, clusterSummary *configv1be
 	// it clears managedFields, resourceVersion and uid in place), so the cache keeps its own copy
 	// and always hands out copies.
 	cacheKey := templateResourcesCacheKey(clusterSummary)
+	cache.mu.Lock()
 	if cached, ok := cache.templateResources[cacheKey]; ok {
-		return deepCopyTemplateResources(cached), nil
+		copied := deepCopyTemplateResources(cached)
+		cache.mu.Unlock()
+		return copied, nil
 	}
+	cache.mu.Unlock()
 
 	result, err := fetchTemplateResourceRefs(ctx, clusterSummary)
 	if err != nil {
 		return nil, err
 	}
 
-	cache.templateResources[cacheKey] = deepCopyTemplateResources(result)
+	copied := deepCopyTemplateResources(result)
+	cache.mu.Lock()
+	cache.templateResources[cacheKey] = copied
+	cache.mu.Unlock()
 	return result, nil
 }
 
@@ -117,13 +140,9 @@ func fetchTemplateResourceRefs(ctx context.Context, clusterSummary *configv1beta
 			return nil, err
 		}
 
-		dr, err := k8s_utils.GetDynamicResourceInterface(restConfig, ref.Resource.GroupVersionKind(), ref.Resource.Namespace)
-		if err != nil {
-			return nil, err
-		}
-
 		var u *unstructured.Unstructured
-		u, err = dr.Get(ctx, ref.Resource.Name, metav1.GetOptions{})
+		u, err = fetchCachedTemplateResource(ctx, restConfig, ref.Resource.GroupVersionKind(),
+			ref.Resource.Namespace, ref.Resource.Name)
 		if err != nil {
 			if apierrors.IsNotFound(err) && ref.Optional {
 				continue
@@ -167,4 +186,47 @@ func extractWatchedFields(u *unstructured.Unstructured, watchFields []string) *u
 		_ = unstructured.SetNestedField(extracted, val, parts...)
 	}
 	return &unstructured.Unstructured{Object: extracted}
+}
+
+var (
+	configMapGVK      = schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"}
+	secretGVK         = schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Secret"}
+	sveltosClusterGVK = libsveltosv1beta1.GroupVersion.WithKind(libsveltosv1beta1.SveltosClusterKind)
+)
+
+// fetchCachedTemplateResource serves management-cluster ConfigMap, Secret, and SveltosCluster
+// templateResourceRefs directly from the controller-runtime informer cache when no tenant
+// impersonation is configured, avoiding direct apiserver GET RPCs on every reconciliation.
+func fetchCachedTemplateResource(ctx context.Context, restConfig *rest.Config,
+	gvk schema.GroupVersionKind, namespace, name string) (*unstructured.Unstructured, error) {
+
+	if restConfig != nil && restConfig.Impersonate.UserName == "" {
+		if mgmtClient := getManagementClusterClient(); mgmtClient != nil {
+			var typed client.Object
+			switch gvk {
+			case configMapGVK:
+				typed = &corev1.ConfigMap{}
+			case secretGVK:
+				typed = &corev1.Secret{}
+			case sveltosClusterGVK:
+				typed = &libsveltosv1beta1.SveltosCluster{}
+			}
+			if typed != nil {
+				if err := mgmtClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, typed); err != nil {
+					return nil, err
+				}
+				typed.GetObjectKind().SetGroupVersionKind(gvk)
+				raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(typed)
+				if err == nil {
+					return &unstructured.Unstructured{Object: raw}, nil
+				}
+			}
+		}
+	}
+
+	dr, err := k8scache.GetDynamicResourceInterface(restConfig, gvk, namespace)
+	if err != nil {
+		return nil, err
+	}
+	return dr.Get(ctx, name, metav1.GetOptions{})
 }

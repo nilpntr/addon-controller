@@ -23,11 +23,11 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/client-go/discovery"
-	diskcached "k8s.io/client-go/discovery/cached"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/restmapper"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+
+	"github.com/projectsveltos/addon-controller/pkg/k8scache"
 )
 
 // contextKeyRestConfig is the key type used to store a remote cluster rest.Config
@@ -83,27 +83,23 @@ func (r *restConfigGetter) ToDiscoveryClient() (discovery.CachedDiscoveryInterfa
 }
 
 func (r *restConfigGetter) newDiscoveryClient() (discovery.CachedDiscoveryInterface, error) {
-	cfg, err := r.ToRESTConfig()
+	dc, _, err := k8scache.GetDiscoveryAndMapper(r.config)
 	if err != nil {
 		return nil, err
 	}
-	dc, err := discovery.NewDiscoveryClientForConfig(cfg)
-	if err != nil {
-		return nil, err
-	}
-	return diskcached.NewMemCacheClient(dc), nil
+	return dc, nil
 }
 
-// ToRESTMapper returns a mapper backed by the same discovery client ToDiscoveryClient returns,
-// so a discovery already done for capabilities is reused by the mapper.
+// ToRESTMapper returns the cached mapper backed by the same discovery client ToDiscoveryClient returns,
+// eliminating repeated /api and /apis discovery sweeps across Helm actions.
 func (r *restConfigGetter) ToRESTMapper() (meta.RESTMapper, error) {
 	r.mapperOnce.Do(func() {
-		dc, err := r.ToDiscoveryClient()
+		_, mapper, err := k8scache.GetDiscoveryAndMapper(r.config)
 		if err != nil {
 			r.mapperErr = err
 			return
 		}
-		r.mapper = restmapper.NewDeferredDiscoveryRESTMapper(dc)
+		r.mapper = mapper
 	})
 	return r.mapper, r.mapperErr
 }

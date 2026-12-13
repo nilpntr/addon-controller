@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"sync"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -38,6 +39,7 @@ import (
 // one ClusterSummary. It is dropped with its context, so memory is bounded by the number of
 // ClusterSummary instances processed at the same time, not by the total number.
 type initPassCache struct {
+	mu                sync.Mutex
 	objects           map[string]client.Object
 	templateResources map[string]map[string]*unstructured.Unstructured
 }
@@ -87,17 +89,24 @@ func (c *initCachingClient) Get(ctx context.Context, key client.ObjectKey, obj c
 	}
 
 	cacheKey := objectCacheKey(key, obj)
+	cache.mu.Lock()
 	if cached, ok := cache.objects[cacheKey]; ok {
+		copied := cached.DeepCopyObject()
+		cache.mu.Unlock()
 		// Hand out a copy: callers are free to modify what they get.
-		reflect.ValueOf(obj).Elem().Set(reflect.ValueOf(cached.DeepCopyObject()).Elem())
+		reflect.ValueOf(obj).Elem().Set(reflect.ValueOf(copied).Elem())
 		return nil
 	}
+	cache.mu.Unlock()
 
 	if err := c.Client.Get(ctx, key, obj, opts...); err != nil {
 		return err
 	}
 
-	cache.objects[cacheKey] = obj.DeepCopyObject().(client.Object)
+	copied := obj.DeepCopyObject().(client.Object)
+	cache.mu.Lock()
+	cache.objects[cacheKey] = copied
+	cache.mu.Unlock()
 	return nil
 }
 

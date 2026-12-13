@@ -42,7 +42,7 @@ import (
 // in a given managed Cluster. All other ClusterSummaries will report a conflict that requires admin intervention to be resolved.
 
 type instance struct {
-	chartMux sync.Mutex // use a Mutex to update chart maps as ClusterSummary MaxConcurrentReconciles is higher than one
+	chartMux sync.RWMutex // RWMutex allows concurrent read lookups across reconcilers and workers
 
 	// Multiple ClusterSummaries might match same managed Cluster and try to deploy same helm release in the same namespace.
 	// That needs to be flagged as a misconfiguration.
@@ -100,7 +100,7 @@ func GetChartManagerInstance(ctx context.Context, c client.Client) (*instance, e
 			managerInstance = &instance{
 				perClusterChartMap:        make(map[string]map[string][]string),
 				perClusterChartVersionMap: make(map[string]map[string]string),
-				chartMux:                  sync.Mutex{},
+				chartMux:                  sync.RWMutex{},
 				logger:                    logr.FromContextOrDiscard(ctx),
 			}
 			managerInstance.clusters = &libsveltosset.Set{}
@@ -360,17 +360,13 @@ func (m *instance) GetManagedHelmReleases(clusterSummary *configv1beta1.ClusterS
 		clusterSummary.Spec.ClusterType)
 	clusterSummaryKey := m.getClusterSummaryKey(clusterSummary.Name)
 
-	m.chartMux.Lock()
-	defer m.chartMux.Unlock()
+	m.chartMux.RLock()
+	defer m.chartMux.RUnlock()
 
-	for releaseKey := range m.perClusterChartMap[clusterKey] {
-		for i := range m.perClusterChartMap[clusterKey][releaseKey] {
-			if m.perClusterChartMap[clusterKey][releaseKey][i] == clusterSummaryKey {
-				if m.isCurrentlyManager(clusterKey, releaseKey, clusterSummaryKey) {
-					rInfo := getReleaseInfoFromKey(releaseKey)
-					info = append(info, *rInfo)
-				}
-			}
+	for releaseKey, list := range m.perClusterChartMap[clusterKey] {
+		if len(list) > 0 && list[0] == clusterSummaryKey {
+			rInfo := getReleaseInfoFromKey(releaseKey)
+			info = append(info, *rInfo)
 		}
 	}
 
@@ -385,8 +381,8 @@ func (m *instance) GetNumberOfRegisteredClusterSummariesForChart(clusterNamespac
 	clusterKey := m.getClusterKey(clusterNamespace, clusterName, clusterType)
 	releaseKey := m.GetReleaseKey(chart.ReleaseNamespace, chart.ReleaseName)
 
-	m.chartMux.Lock()
-	defer m.chartMux.Unlock()
+	m.chartMux.RLock()
+	defer m.chartMux.RUnlock()
 
 	return len(m.perClusterChartMap[clusterKey][releaseKey])
 }
@@ -398,10 +394,16 @@ func (m *instance) GetRegisteredClusterSummariesForChart(clusterNamespace, clust
 
 	clusterKey := m.getClusterKey(clusterNamespace, clusterName, clusterType)
 	releaseKey := m.GetReleaseKey(chart.ReleaseNamespace, chart.ReleaseName)
-	m.chartMux.Lock()
-	defer m.chartMux.Unlock()
+	m.chartMux.RLock()
+	defer m.chartMux.RUnlock()
 
-	return m.perClusterChartMap[clusterKey][releaseKey]
+	src := m.perClusterChartMap[clusterKey][releaseKey]
+	if len(src) == 0 {
+		return nil
+	}
+	cp := make([]string, len(src))
+	copy(cp, src)
+	return cp
 }
 
 // CanManageChart returns true if a ClusterSummary can manage the helm chart.
@@ -413,8 +415,8 @@ func (m *instance) CanManageChart(clusterSummary *configv1beta1.ClusterSummary,
 		clusterSummary.Spec.ClusterType)
 	releaseKey := m.GetReleaseKey(chart.ReleaseNamespace, chart.ReleaseName)
 	clusterSummaryKey := m.getClusterSummaryKey(clusterSummary.Name)
-	m.chartMux.Lock()
-	defer m.chartMux.Unlock()
+	m.chartMux.RLock()
+	defer m.chartMux.RUnlock()
 
 	if !m.IsChartManaged(clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 		clusterSummary.Spec.ClusterType, chart) {

@@ -31,16 +31,16 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
 	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
-	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
 	driftdetection "github.com/projectsveltos/addon-controller/pkg/drift-detection"
+	"github.com/projectsveltos/addon-controller/pkg/k8scache"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
@@ -590,7 +590,7 @@ func deployUnstructuredResources(ctx context.Context, restConfig *rest.Config,
 	for i := range referencedUnstructured {
 		policy := referencedUnstructured[i]
 
-		dr, err := k8s_utils.GetDynamicResourceInterface(restConfig, policy.GroupVersionKind(), policy.GetNamespace())
+		dr, err := k8scache.GetDynamicResourceInterface(restConfig, policy.GroupVersionKind(), policy.GetNamespace())
 		if err != nil {
 			logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to get dynamic client: %v", err))
 			return err
@@ -664,7 +664,7 @@ func unDeployResourceSummaryInstance(ctx context.Context, clusterNamespace, clus
 func listDriftDetectionManagerDeployments(ctx context.Context, restConfig *rest.Config,
 	lbls map[string]string) ([]appsv1.Deployment, error) {
 
-	clientset, err := kubernetes.NewForConfig(restConfig)
+	clientset, err := k8scache.GetClientset(restConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -743,7 +743,7 @@ func findDriftDetectionManagerDeployment(ctx context.Context, restConfig *rest.C
 func removeDuplicateDriftDetectionManagers(ctx context.Context, restConfig *rest.Config,
 	duplicates []appsv1.Deployment, kept string, logger logr.Logger) error {
 
-	clientset, err := kubernetes.NewForConfig(restConfig)
+	clientset, err := k8scache.GetClientset(restConfig)
 	if err != nil {
 		return err
 	}
@@ -860,7 +860,7 @@ func removeDriftDetectionManagerFromManagementCluster(ctx context.Context,
 			policy.SetNamespace(getSveltosNamespace())
 		}
 
-		dr, err := k8s_utils.GetDynamicResourceInterface(restConfig, policy.GroupVersionKind(), policy.GetNamespace())
+		dr, err := k8scache.GetDynamicResourceInterface(restConfig, policy.GroupVersionKind(), policy.GetNamespace())
 		if err != nil {
 			logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to get dynamic client: %v", err))
 			return err

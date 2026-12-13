@@ -19,12 +19,14 @@ package clusterops
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2/textlogger"
@@ -72,10 +74,25 @@ func IsReloaderInstalled(ctx context.Context, c client.Client) (bool, error) {
 func removeReloaderInstance(ctx context.Context, reloaderClient client.Client, profileName string,
 	feature libsveltosv1beta1.FeatureID, logger logr.Logger) error {
 
-	installed, err := IsReloaderInstalled(ctx, reloaderClient)
-	if err != nil {
-		logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to verify if Reloader is installed %v", err))
-		return err
+	// Fast path: try direct Get by deterministic name first (saves a CRD Get + full List).
+	directReloader := &libsveltosv1beta1.Reloader{}
+	err := reloaderClient.Get(ctx, types.NamespacedName{Name: GetReloaderName(profileName, feature)}, directReloader)
+	if err == nil {
+		logger = logger.WithValues("reloader", directReloader.Name)
+		logger.V(logs.LogDebug).Info("deleting reloader")
+		return reloaderClient.Delete(ctx, directReloader)
+	}
+	if meta.IsNoMatchError(err) {
+		return nil
+	}
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+
+	installed, instErr := IsReloaderInstalled(ctx, reloaderClient)
+	if instErr != nil {
+		logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to verify if Reloader is installed %v", instErr))
+		return instErr
 	}
 
 	if !installed {
@@ -131,6 +148,10 @@ func deployReloaderInstance(ctx context.Context, reloaderClient client.Client,
 	if reloader == nil {
 		// Reloader is not present in the managed cluster
 		return createReloaderInstance(ctx, reloaderClient, profileName, feature, reloaderInfo)
+	}
+
+	if reflect.DeepEqual(reloader.Spec.ReloaderInfo, reloaderInfo) {
+		return nil
 	}
 
 	reloader.Spec.ReloaderInfo = reloaderInfo

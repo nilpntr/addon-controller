@@ -25,11 +25,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	driftdetection "github.com/projectsveltos/addon-controller/pkg/drift-detection"
+	"github.com/projectsveltos/addon-controller/pkg/k8scache"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/agentgroup"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
@@ -232,7 +232,7 @@ func removeDriftDetectionManagerDeploymentOfCluster(ctx context.Context, restCon
 	logger logr.Logger) error {
 
 	lbls := getDriftDetectionManagerLabels(clusterNamespace, clusterName, clusterType)
-	clientset, err := kubernetes.NewForConfig(restConfig)
+	clientset, err := k8scache.GetClientset(restConfig)
 	if err != nil {
 		return err
 	}
@@ -265,7 +265,7 @@ func removeClusterFromDriftDetectionManagerGroups(ctx context.Context, c client.
 		return nil
 	}
 
-	clientset, err := kubernetes.NewForConfig(restConfig)
+	clientset, err := k8scache.GetClientset(restConfig)
 	if err != nil {
 		return err
 	}

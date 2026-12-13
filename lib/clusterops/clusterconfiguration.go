@@ -93,6 +93,11 @@ func updateClusterProfileResources(ctx context.Context, c client.Client, profile
 	profileResources := &clusterConfiguration.Status.ClusterProfileResources[index]
 	for i := range profileResources.Features {
 		if profileResources.Features[i].FeatureID == featureID {
+			if len(policyDeployed) == 0 && len(chartDeployed) == 0 &&
+				len(profileResources.Features[i].Resources) == 0 &&
+				len(profileResources.Features[i].Charts) == 0 {
+				return nil
+			}
 			if policyDeployed != nil {
 				profileResources.Features[i].Resources = policyDeployed
 			}
@@ -105,6 +110,9 @@ func updateClusterProfileResources(ctx context.Context, c client.Client, profile
 	}
 
 	if !isPresent {
+		if len(policyDeployed) == 0 && len(chartDeployed) == 0 {
+			return nil
+		}
 		if profileResources.Features == nil {
 			profileResources.Features = make([]configv1beta1.Feature, 0)
 		}
@@ -130,6 +138,11 @@ func updateProfileResources(ctx context.Context, c client.Client, profileRef *co
 	profileResources := &clusterConfiguration.Status.ProfileResources[index]
 	for i := range profileResources.Features {
 		if profileResources.Features[i].FeatureID == featureID {
+			if len(policyDeployed) == 0 && len(chartDeployed) == 0 &&
+				len(profileResources.Features[i].Resources) == 0 &&
+				len(profileResources.Features[i].Charts) == 0 {
+				return nil
+			}
 			if policyDeployed != nil {
 				profileResources.Features[i].Resources = policyDeployed
 			}
@@ -142,6 +155,9 @@ func updateProfileResources(ctx context.Context, c client.Client, profileRef *co
 	}
 
 	if !isPresent {
+		if len(policyDeployed) == 0 && len(chartDeployed) == 0 {
+			return nil
+		}
 		if profileResources.Features == nil {
 			profileResources.Features = make([]configv1beta1.Feature, 0)
 		}

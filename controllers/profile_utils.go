@@ -25,6 +25,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/dariubs/percent"
 	"github.com/go-logr/logr"
@@ -312,14 +313,36 @@ func updateClusterConfigurationWithProfile(ctx context.Context, c client.Client,
 
 // createClusterConfiguration creates ClusterConfiguration given a Sveltos/Cluster.
 // If already existing, fetches and returns the existing one.
+// When profile is non-nil, attaches it as an initial OwnerReference so the caller does not
+// need a second PUT RPC right after creation.
 func createClusterConfiguration(ctx context.Context, c client.Client,
-	cluster *corev1.ObjectReference) (*configv1beta1.ClusterConfiguration, error) {
+	profile client.Object, cluster *corev1.ObjectReference) (*configv1beta1.ClusterConfiguration, error) {
 
 	clusterConfigurationName := getClusterConfigurationName(cluster.Name, clusterproxy.GetClusterType(cluster))
+	// Fast cached Get check to avoid sending a 409 AlreadyExists Create RPC on every reconcile.
+	if existing, err := getClusterConfiguration(ctx, c, cluster.Namespace, clusterConfigurationName); err == nil {
+		return existing, nil
+	} else if !apierrors.IsNotFound(err) {
+		return nil, err
+	}
+
+	var ownerRefs []metav1.OwnerReference
+	if profile != nil {
+		ownerRefs = []metav1.OwnerReference{
+			{
+				Kind:       profile.GetObjectKind().GroupVersionKind().Kind,
+				UID:        profile.GetUID(),
+				APIVersion: configv1beta1.GroupVersion.String(),
+				Name:       profile.GetName(),
+			},
+		}
+	}
+
 	clusterConfiguration := &configv1beta1.ClusterConfiguration{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: cluster.Namespace,
-			Name:      clusterConfigurationName,
+			Namespace:       cluster.Namespace,
+			Name:            clusterConfigurationName,
+			OwnerReferences: ownerRefs,
 			Labels: map[string]string{
 				configv1beta1.ClusterNameLabel: cluster.Name,
 				configv1beta1.ClusterTypeLabel: string(clusterproxy.GetClusterType(cluster)),
@@ -344,26 +367,62 @@ func createClusterConfiguration(ctx context.Context, c client.Client,
 // - updates (eventually) corresponding ClusterConfiguration if one already exists
 // Both create and update only add ClusterProfile/Profile as OwnerReference for ClusterConfiguration
 func updateClusterConfigurations(ctx context.Context, c client.Client, profileScope *scope.ProfileScope) error {
-	for i := range profileScope.GetStatus().MatchingClusterRefs {
-		cluster := profileScope.GetStatus().MatchingClusterRefs[i]
-
-		// Create ClusterConfiguration if not already existing.
-		clusterConfiguration, err := createClusterConfiguration(ctx, c, &cluster)
-		if err != nil {
-			profileScope.Error(err, fmt.Sprintf("failed to create ClusterConfiguration for cluster %s/%s",
-				cluster.Namespace, cluster.Name))
-			return err
+	refs := profileScope.GetStatus().MatchingClusterRefs
+	if len(refs) <= 1 {
+		for i := range refs {
+			cluster := refs[i]
+			clusterConfiguration, err := createClusterConfiguration(ctx, c, profileScope.Profile, &cluster)
+			if err != nil {
+				profileScope.Error(err, fmt.Sprintf("failed to create ClusterConfiguration for cluster %s/%s",
+					cluster.Namespace, cluster.Name))
+				return err
+			}
+			if err := updateClusterConfigurationWithProfile(ctx, c, profileScope.Profile, clusterConfiguration); err != nil {
+				profileScope.Error(err, fmt.Sprintf("failed to update ClusterConfiguration for cluster %s/%s",
+					cluster.Namespace, cluster.Name))
+				return err
+			}
 		}
-		// Update ClusterConfiguration
-		err = updateClusterConfigurationWithProfile(ctx, c, profileScope.Profile, clusterConfiguration)
-		if err != nil {
-			profileScope.Error(err, fmt.Sprintf("failed to update ClusterConfiguration for cluster %s/%s",
-				cluster.Namespace, cluster.Name))
-			return err
-		}
+		return nil
 	}
 
-	return nil
+	const maxParallel = 16
+	sem := make(chan struct{}, min(maxParallel, len(refs)))
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	for i := range refs {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(cluster corev1.ObjectReference) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			clusterConfiguration, err := createClusterConfiguration(ctx, c, profileScope.Profile, &cluster)
+			if err != nil {
+				profileScope.Error(err, fmt.Sprintf("failed to create ClusterConfiguration for cluster %s/%s",
+					cluster.Namespace, cluster.Name))
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
+				return
+			}
+			if err := updateClusterConfigurationWithProfile(ctx, c, profileScope.Profile, clusterConfiguration); err != nil {
+				profileScope.Error(err, fmt.Sprintf("failed to update ClusterConfiguration for cluster %s/%s",
+					cluster.Namespace, cluster.Name))
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
+			}
+		}(refs[i])
+	}
+	wg.Wait()
+	return firstErr
 }
 
 // cleanClusterConfigurations finds all ClusterConfigurations currently owned by ClusterProfile/Profile.
@@ -395,6 +454,13 @@ func cleanClusterConfigurations(ctx context.Context, c client.Client, profileSco
 		return err
 	}
 
+	targetGK := schema.GroupKind{
+		Group: configv1beta1.GroupVersion.Group,
+		Kind:  profileScope.Profile.GetObjectKind().GroupVersionKind().Kind,
+	}
+	profileName := profileScope.Profile.GetName()
+	isClusterProfile := targetGK.Kind == configv1beta1.ClusterProfileKind
+
 	for i := range clusterConfigurationList.Items {
 		cc := &clusterConfigurationList.Items[i]
 
@@ -410,6 +476,10 @@ func cleanClusterConfigurations(ctx context.Context, c client.Client, profileSco
 			continue
 		}
 
+		if !clusterConfigurationReferencesProfile(cc, profileScope.Profile, targetGK, profileName, isClusterProfile) {
+			continue
+		}
+
 		err = cleanClusterConfiguration(ctx, c, profileScope.Profile, cc)
 		if err != nil && !apierrors.IsNotFound(err) {
 			return err
@@ -418,13 +488,40 @@ func cleanClusterConfigurations(ctx context.Context, c client.Client, profileSco
 	return nil
 }
 
+func clusterConfigurationReferencesProfile(cc *configv1beta1.ClusterConfiguration,
+	profile client.Object, targetGK schema.GroupKind, profileName string, isClusterProfile bool) bool {
+
+	if util.IsOwnedByObject(cc, profile, targetGK) {
+		return true
+	}
+	if isClusterProfile {
+		for j := range cc.Status.ClusterProfileResources {
+			if cc.Status.ClusterProfileResources[j].ClusterProfileName == profileName {
+				return true
+			}
+		}
+	} else {
+		for j := range cc.Status.ProfileResources {
+			if cc.Status.ProfileResources[j].ProfileName == profileName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func cleanClusterConfiguration(ctx context.Context, c client.Client, profile client.Object,
 	clusterConfiguration *configv1beta1.ClusterConfiguration) error {
 
 	// remove ClusterProfile/Profile as one of the ClusterConfiguration's owners
-	err := cleanClusterConfigurationOwnerReferences(ctx, c, profile, clusterConfiguration)
+	deleted, err := cleanClusterConfigurationOwnerReferences(ctx, c, profile, clusterConfiguration)
 	if err != nil {
 		return err
+	}
+	if deleted {
+		// ClusterConfiguration was deleted because this profile was its last owner;
+		// skip the follow-up status update (which would read the stale informer cache and 404).
+		return nil
 	}
 
 	// remove the section in ClusterConfiguration.Status.ProfileResource used for this ClusterProfile/Profile
@@ -437,7 +534,7 @@ func cleanClusterConfiguration(ctx context.Context, c client.Client, profile cli
 }
 
 func cleanClusterConfigurationOwnerReferences(ctx context.Context, c client.Client, profile client.Object,
-	clusterConfiguration *configv1beta1.ClusterConfiguration) error {
+	clusterConfiguration *configv1beta1.ClusterConfiguration) (bool, error) {
 
 	ownerRef := metav1.OwnerReference{
 		Kind:       profile.GetObjectKind().GroupVersionKind().Kind,
@@ -451,11 +548,14 @@ func cleanClusterConfigurationOwnerReferences(ctx context.Context, c client.Clie
 		Kind:  profile.GetObjectKind().GroupVersionKind().Kind,
 	}
 
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	deleted := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		deleted = false
 		currentClusterConfiguration, err := getClusterConfiguration(ctx, c,
 			clusterConfiguration.Namespace, clusterConfiguration.Name)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
+				deleted = true
 				return nil
 			}
 			return err
@@ -467,11 +567,19 @@ func cleanClusterConfigurationOwnerReferences(ctx context.Context, c client.Clie
 
 		currentClusterConfiguration.OwnerReferences = util.RemoveOwnerRef(currentClusterConfiguration.OwnerReferences, ownerRef)
 		if len(currentClusterConfiguration.OwnerReferences) == 0 {
-			return c.Delete(ctx, currentClusterConfiguration)
-		} else {
-			return c.Update(ctx, currentClusterConfiguration)
+			if err := c.Delete(ctx, currentClusterConfiguration); err != nil {
+				if apierrors.IsNotFound(err) {
+					deleted = true
+					return nil
+				}
+				return err
+			}
+			deleted = true
+			return nil
 		}
+		return c.Update(ctx, currentClusterConfiguration)
 	})
+	return deleted, err
 }
 
 func cleanClusterConfigurationProfileResources(ctx context.Context, c client.Client, profile client.Object,
@@ -576,8 +684,8 @@ func updateClusterSummary(ctx context.Context, c client.Client, profileScope *sc
 
 	annotations := getClusterSummaryAnnotations(profileScope.Profile.GetAnnotations(), clusterSummary.Annotations)
 
-	if reflect.DeepEqual(profileScope.GetSpec(), clusterSummary.Spec.ClusterProfileSpec) &&
-		reflect.DeepEqual(annotations, clusterSummary.Annotations) &&
+	if reflect.DeepEqual(*profileScope.GetSpec(), clusterSummary.Spec.ClusterProfileSpec) &&
+		stringMapsEqual(annotations, clusterSummary.Annotations) &&
 		!tenantLabelsChanged(profileScope.Profile.GetLabels(), clusterSummary.Labels) {
 		// Nothing has changed
 		return clusterSummary, nil
@@ -619,6 +727,18 @@ func getClusterSummaryAnnotations(profileAnnotations, clusterSummaryAnnotations 
 	}
 
 	return annotations
+}
+
+func stringMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
 }
 
 func addClusterSummaryLabels(clusterSummary *configv1beta1.ClusterSummary, profileScope *scope.ProfileScope,
@@ -720,6 +840,85 @@ func createClusterSummary(ctx context.Context, c client.Client, profileScope *sc
 // visible (ClusterSummary.Status.PendingFeatures), it does not deploy anything.
 // Return an error if due to MaxUpdate not all ClusterSummaries are synced
 func updateClusterSummaries(ctx context.Context, c client.Client, profileScope *scope.ProfileScope) error {
+	// Fast path when MaxUpdate is unset: skip expensive spec hashing & rollout bookkeeping
+	// and fan out ClusterSummary create/update calls concurrently across matching clusters.
+	if profileScope.GetSpec().MaxUpdate == nil {
+		refs := profileScope.GetStatus().MatchingClusterRefs
+		var (
+			wg                            sync.WaitGroup
+			mu                            sync.Mutex
+			firstErr                      error
+			matchingClusterSummaryDeleted bool
+			pausedClusters                []corev1.ObjectReference
+		)
+		emptyUpdating := &libsveltosset.Set{}
+		runOne := func(cluster *corev1.ObjectReference) {
+			logger := profileScope.Logger.WithValues("cluster",
+				fmt.Sprintf("%s:%s/%s", cluster.Kind, cluster.Namespace, cluster.Name))
+			outcome, err := updateClusterSummaryInstanceForCluster(ctx, c, cluster, profileScope,
+				emptyUpdating, logger)
+			if err != nil {
+				var deletedErr *ClusterSummaryDeletedError
+				if errors.As(err, &deletedErr) {
+					mu.Lock()
+					matchingClusterSummaryDeleted = true
+					mu.Unlock()
+					return
+				}
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				return
+			}
+			if outcome == updateDeferred {
+				mu.Lock()
+				pausedClusters = append(pausedClusters, *cluster)
+				mu.Unlock()
+			}
+		}
+
+		if len(refs) <= 1 {
+			for i := range refs {
+				runOne(&refs[i])
+			}
+		} else {
+			const maxParallel = 16
+			sem := make(chan struct{}, min(maxParallel, len(refs)))
+			for i := range refs {
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(idx int) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					runOne(&refs[idx])
+				}(i)
+			}
+			wg.Wait()
+		}
+
+		if firstErr != nil {
+			return firstErr
+		}
+		if matchingClusterSummaryDeleted {
+			return fmt.Errorf("some clusterSummaries are being deleted. Must reconcile again")
+		}
+		if len(pausedClusters) > 0 {
+			if err := updateClusterSummariesOfPausedClusters(ctx, c, profileScope, pausedClusters, emptyUpdating); err != nil {
+				return err
+			}
+		}
+		if len(profileScope.GetStatus().UpdatedClusters.Clusters) > 0 ||
+			len(profileScope.GetStatus().UpdatingClusters.Clusters) > 0 ||
+			len(profileScope.GetStatus().UpdatedClusters.Hash) > 0 ||
+			len(profileScope.GetStatus().UpdatingClusters.Hash) > 0 {
+			profileScope.GetStatus().UpdatedClusters = configv1beta1.Clusters{}
+			profileScope.GetStatus().UpdatingClusters = configv1beta1.Clusters{}
+		}
+		return nil
+	}
+
 	currentHash := getProfileSpecHash(profileScope)
 
 	// Remove Status.UpdatedClusters if hash is different
@@ -1039,6 +1238,9 @@ func cleanClusterSummaries(ctx context.Context, c client.Client, profileScope *s
 
 				currentClusterSummary, err := updateClusterSummary(ctx, c, profileScope, cs, clusterRef)
 				if err != nil {
+					if apierrors.IsNotFound(err) {
+						continue
+					}
 					profileScope.Error(err, fmt.Sprintf("failed to update ClusterSummary for cluster %s/%s",
 						cs.Namespace, cs.Name))
 					return err
@@ -1046,7 +1248,7 @@ func cleanClusterSummaries(ctx context.Context, c client.Client, profileScope *s
 
 				foundClusterSummaries = true
 				err = c.Delete(ctx, currentClusterSummary)
-				if err != nil {
+				if err != nil && !apierrors.IsNotFound(err) {
 					profileScope.Error(err, fmt.Sprintf("failed to delete ClusterSummary for cluster %s/%s",
 						cs.Namespace, cs.Name))
 					return err
@@ -1169,11 +1371,19 @@ func createClusterReport(ctx context.Context, c client.Client, profile client.Ob
 		lbls[clusterops.ProfileLabelName] = profile.GetName()
 	}
 
+	clusterReportName := clusterops.GetClusterReportName(profile.GetObjectKind().GroupVersionKind().Kind, profile.GetName(),
+		cluster.Name, clusterType)
+	existingReport := &configv1beta1.ClusterReport{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: cluster.Namespace, Name: clusterReportName}, existingReport); err == nil {
+		return nil
+	} else if !apierrors.IsNotFound(err) {
+		return err
+	}
+
 	clusterReport := &configv1beta1.ClusterReport{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: cluster.Namespace,
-			Name: clusterops.GetClusterReportName(profile.GetObjectKind().GroupVersionKind().Kind, profile.GetName(),
-				cluster.Name, clusterType),
+			Name:      clusterReportName,
 			Labels: lbls,
 			OwnerReferences: []metav1.OwnerReference{
 				{

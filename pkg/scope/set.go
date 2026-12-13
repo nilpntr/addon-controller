@@ -24,7 +24,6 @@ import (
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sigs.k8s.io/cluster-api/util/patch"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
@@ -48,11 +47,6 @@ func NewSetScope(params SetScopeParams) (*SetScope, error) {
 		return nil, errors.New("failed to generate new scope from nil Set")
 	}
 
-	helper, err := patch.NewHelper(params.Set, params.Client)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to init patch helper")
-	}
-
 	if params.Set.GetObjectKind().GroupVersionKind().Kind != libsveltosv1beta1.ClusterSetKind &&
 		params.Set.GetObjectKind().GroupVersionKind().Kind != libsveltosv1beta1.SetKind {
 
@@ -64,7 +58,7 @@ func NewSetScope(params SetScopeParams) (*SetScope, error) {
 		Logger:         params.Logger,
 		client:         params.Client,
 		Set:            params.Set,
-		patchHelper:    helper,
+		patchHelper:    newFastPatcher(params.Set, params.Client),
 		controllerName: params.ControllerName,
 	}, nil
 }
@@ -73,7 +67,7 @@ func NewSetScope(params SetScopeParams) (*SetScope, error) {
 type SetScope struct {
 	logr.Logger
 	client         client.Client
-	patchHelper    *patch.Helper
+	patchHelper    *fastPatcher
 	Set            client.Object
 	controllerName string
 }
