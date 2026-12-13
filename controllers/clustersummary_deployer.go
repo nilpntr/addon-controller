@@ -49,6 +49,39 @@ const (
 	configurationHash           = "configurationHash"
 )
 
+// asyncPendingError marks normal asynchronous deployer states (queued / in-progress)
+// so ClusterSummaryReconciler does not apply failure backoff or cooldown lockouts while
+// waiting for FastDeployer's completion callback.
+type asyncPendingError struct {
+	msg string
+}
+
+func (e *asyncPendingError) Error() string { return e.msg }
+
+func newAsyncPendingError(msg string) error { return &asyncPendingError{msg: msg} }
+
+// isAsyncPendingError returns true iff err is non-nil and every underlying error
+// (including joined errors) is an asyncPendingError.
+func isAsyncPendingError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if u, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := u.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		for _, sub := range errs {
+			if !isAsyncPendingError(sub) {
+				return false
+			}
+		}
+		return true
+	}
+	var ap *asyncPendingError
+	return errors.As(err, &ap)
+}
+
 func startDriftDetectionInMgmtCluster(o deployer.Options) bool {
 	if o.HandlerOptions == nil {
 		return false
@@ -216,7 +249,7 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 			}
 		}
 		if *deployerStatus == libsveltosv1beta1.FeatureStatusProvisioning {
-			return fmt.Errorf("feature is still being provisioned")
+			return newAsyncPendingError("feature is still being provisioned")
 		}
 	} else {
 		if isPullMode && pullmode.IsBeingProvisioned(ctx, r.Client, clusterSummary.Spec.ClusterNamespace,
@@ -246,7 +279,7 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 		return err
 	}
 
-	return fmt.Errorf("request is queued")
+	return newAsyncPendingError("request is queued")
 }
 
 func (r *ClusterSummaryReconciler) handleDeployerError(deployerError error, clusterSummaryScope *scope.ClusterSummaryScope,
@@ -453,6 +486,8 @@ func genericDeploy(ctx context.Context, c client.Client,
 	clusterType libsveltosv1beta1.ClusterType,
 	o deployer.Options, logger logr.Logger) error {
 
+	ctx = withInitPassCache(ctx)
+
 	// Code common to all features
 	// Feature specific code (featureHandler.deploy is invoked)
 	// Code common to all features
@@ -501,6 +536,17 @@ func (r *ClusterSummaryReconciler) undeployFeature(ctx context.Context, clusterS
 		return nil
 	}
 
+	// Fast path: if this feature was never configured in the spec and has no recorded
+	// FeatureSummary or DeployedGroupVersionKind (and not DryRun), there is nothing to
+	// undeploy on either the managed or management cluster. Skip queuing a worker job.
+	if !clusterSummaryScope.IsDryRunSync() &&
+		getFeatureSummaryForFeatureID(clusterSummary, f.id) == nil &&
+		getFeatureDeploymentInfoForFeatureID(clusterSummary, f.id) == nil &&
+		!hasFeatureSpecConfigured(clusterSummary, f.id) {
+		logger.V(logs.LogDebug).Info("feature was never deployed, skipping undeploy")
+		return nil
+	}
+
 	isPullMode, err := clusterproxy.IsClusterInPullMode(ctx, r.Client, clusterSummary.Spec.ClusterNamespace,
 		clusterSummary.Spec.ClusterName, clusterSummary.Spec.ClusterType, logger)
 	if err != nil {
@@ -537,7 +583,7 @@ func (r *ClusterSummaryReconciler) processUndeployResult(ctx context.Context, cl
 			s := libsveltosv1beta1.FeatureStatusRemoving
 			status = &s
 			r.updateFeatureStatus(clusterSummaryScope, f.id, status, nil, result.Err, logger)
-			return fmt.Errorf("feature is still being removed")
+			return newAsyncPendingError("feature is still being removed")
 		}
 
 		clustercache.GetManager().InvalidateOnAuthError(clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
@@ -613,7 +659,7 @@ func (r *ClusterSummaryReconciler) processUndeployResult(ctx context.Context, cl
 		return err
 	}
 
-	return fmt.Errorf("cleanup request is queued")
+	return newAsyncPendingError("cleanup request is queued")
 }
 
 // markUndeployFailureRetriable sets the feature status back to Removing (undeploy will be retried)
@@ -725,7 +771,7 @@ func (r *ClusterSummaryReconciler) processUndeployResultInPullMode(ctx context.C
 		return err
 	}
 
-	return fmt.Errorf("cleanup request is queued")
+	return newAsyncPendingError("cleanup request is queued")
 }
 
 func genericUndeploy(ctx context.Context, c client.Client,
@@ -868,6 +914,20 @@ func (r *ClusterSummaryReconciler) isFeatureFailedWithNonRetriableError(clusterS
 
 // isFeatureRemoved returns true if feature is marked as removed (present in FeatureSummaries and status
 // is set to Removed).
+func hasFeatureSpecConfigured(clusterSummary *configv1beta1.ClusterSummary, featureID libsveltosv1beta1.FeatureID) bool {
+	spec := &clusterSummary.Spec.ClusterProfileSpec
+	switch featureID {
+	case libsveltosv1beta1.FeatureResources:
+		return len(spec.PolicyRefs) > 0
+	case libsveltosv1beta1.FeatureHelm:
+		return len(spec.HelmCharts) > 0 || len(clusterSummary.Status.HelmReleaseSummaries) > 0
+	case libsveltosv1beta1.FeatureKustomize:
+		return len(spec.KustomizationRefs) > 0
+	default:
+		return true
+	}
+}
+
 func (r *ClusterSummaryReconciler) isFeatureRemoved(clusterSummaryScope *scope.ClusterSummaryScope,
 	featureID libsveltosv1beta1.FeatureID) bool {
 

@@ -30,24 +30,32 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
-	"k8s.io/client-go/discovery"
-	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/restmapper"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	"github.com/projectsveltos/addon-controller/pkg/k8scache"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	libsveltosset "github.com/projectsveltos/libsveltos/lib/set"
 )
 
 var (
-	getManagerLock  = &sync.Mutex{}
-	managerInstance *manager
+	getManagerLock     = &sync.Mutex{}
+	managerInstance    *manager
+	watcherEnqueueMu   sync.RWMutex
+	watcherEnqueueFunc func(namespace, name string)
 )
+
+// SetWatcherEnqueueFunc registers an in-memory ClusterSummary enqueue callback used by
+// dynamic watchers to wake ClusterSummaryReconciler immediately without etcd annotation writes.
+func SetWatcherEnqueueFunc(fn func(namespace, name string)) {
+	watcherEnqueueMu.Lock()
+	watcherEnqueueFunc = fn
+	watcherEnqueueMu.Unlock()
+}
 
 type manager struct {
 	log logr.Logger
@@ -398,19 +406,12 @@ func (m *manager) startWatcher(ctx context.Context, gvk *schema.GroupVersionKind
 // getListerWatcher returns a cache.ListerWatcher scoped to gvk's resource, cluster-wide -
 // matching the scope the previous SharedIndexInformer-based watcher used.
 func (m *manager) getListerWatcher(gvk *schema.GroupVersionKind) (cache.ListerWatcher, error) {
-	d, err := dynamic.NewForConfig(m.config)
+	entry, err := k8scache.Default().Get(m.config)
 	if err != nil {
 		return nil, err
 	}
 
-	dc := discovery.NewDiscoveryClientForConfigOrDie(m.config)
-	groupResources, err := restmapper.GetAPIGroupResources(dc)
-	if err != nil {
-		return nil, err
-	}
-	mapper := restmapper.NewDiscoveryRESTMapper(groupResources)
-
-	mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	mapping, err := entry.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 	if err != nil {
 		// getListerWatcher is only called after verifying resource is installed.
 		return nil, err
@@ -422,7 +423,7 @@ func (m *manager) getListerWatcher(gvk *schema.GroupVersionKind) (cache.ListerWa
 		Resource: mapping.Resource.Resource,
 	}
 
-	resourceClient := d.Resource(resourceId)
+	resourceClient := entry.Dynamic.Resource(resourceId)
 
 	return &cache.ListWatch{
 		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
@@ -555,9 +556,6 @@ func (s *discardingStore) GetByKey(key string) (item interface{}, exists bool, e
 // templateResourceRefsWatchedIgnoreStatus consumers should be notified of what would otherwise
 // be a status-only change.
 func (m *manager) react(oldGeneration *int64, newObj client.Object, logger logr.Logger) {
-	m.watchMu.RLock()
-	defer m.watchMu.RUnlock()
-
 	ref := corev1.ObjectReference{
 		Kind:       newObj.GetObjectKind().GroupVersionKind().Kind,
 		APIVersion: newObj.GetObjectKind().GroupVersionKind().GroupVersion().String(),
@@ -567,48 +565,54 @@ func (m *manager) react(oldGeneration *int64, newObj client.Object, logger logr.
 
 	logger = logger.WithValues("resource", fmt.Sprintf("%s/%s", ref.Namespace, ref.Name))
 
-	// finds all ClusterSummary objects that want to be informed about updates to this specific resource.
-	// It takes into account registrations made through KustomizationRefs
+	// Snapshot consumers under watchMu.RLock(), then release the lock BEFORE notifying
+	// consumers so network I/O or requeues never stall other watchers.
+	var toNotify []corev1.ObjectReference
+	m.watchMu.RLock()
 	if v, ok := m.mgmtResourcesWatchedKustomizeRef[ref]; ok {
-		m.notify(v, logger)
+		toNotify = append(toNotify, v.Items()...)
 	}
-
-	// finds all ClusterSummary objects that want to be informed about updates to this specific resource.
-	// It takes into account registrations made through PolicyRefs
 	if v, ok := m.mgmtResourcesWatchedPolicyRef[ref]; ok {
-		m.notify(v, logger)
+		toNotify = append(toNotify, v.Items()...)
 	}
-
-	// finds all ClusterSummary objects that want to be informed about updates to this specific resource.
-	// It takes into account registrations made through TemplateResourceRefs.
-	// Consumers interested in ALL changes
 	if v, ok := m.templateResourceRefsWatched[ref]; ok {
-		m.notify(v, logger)
+		toNotify = append(toNotify, v.Items()...)
 	}
-
-	// finds all ClusterSummary objects that want to be informed about updates to this specific resource.
-	// It takes into account registrations made through TemplateResourceRefs.
-	// Consumers ignoring Status changes
 	if v, ok := m.templateResourceRefsWatchedIgnoreStatus[ref]; ok {
-		// - Or the Generation has increased (Spec/Metadata change)
 		if oldGeneration == nil || *oldGeneration != newObj.GetGeneration() {
-			m.notify(v, logger)
+			toNotify = append(toNotify, v.Items()...)
 		} else {
 			logger.V(logs.LogDebug).Info("skipping notification: only status changed")
 		}
 	}
-}
+	m.watchMu.RUnlock()
 
-func (m *manager) notify(consumers *libsveltosset.Set, logger logr.Logger) {
-	requestors := consumers.Items()
-	for i := range requestors {
+	if len(toNotify) == 0 {
+		return
+	}
+
+	seen := make(map[types.NamespacedName]struct{}, len(toNotify))
+	for i := range toNotify {
+		nn := types.NamespacedName{Namespace: toNotify[i].Namespace, Name: toNotify[i].Name}
+		if _, dup := seen[nn]; dup {
+			continue
+		}
+		seen[nn] = struct{}{}
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("got change notification. Notifying %s/%s",
-			requestors[i].Namespace, requestors[i].Name))
-		m.notifyConsumer(&requestors[i])
+			toNotify[i].Namespace, toNotify[i].Name))
+		m.notifyConsumer(&toNotify[i])
 	}
 }
 
 func (m *manager) notifyConsumer(consumer *corev1.ObjectReference) {
+	watcherEnqueueMu.RLock()
+	enqueue := watcherEnqueueFunc
+	watcherEnqueueMu.RUnlock()
+	if enqueue != nil {
+		enqueue(consumer.Namespace, consumer.Name)
+		return
+	}
+
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		currentRequestor := &configv1beta1.ClusterSummary{}
 		err := m.Get(context.TODO(),
@@ -710,7 +714,7 @@ func (m *manager) setGVKMapEntryForFeatureID(gvk schema.GroupVersionKind, fID li
 		if currentSet.Len() != 0 {
 			m.requestorForMgmtResourcesPolicyRef[gvk] = currentSet
 		} else {
-			delete(m.requestorForMgmtResourcesKustomizeRef, gvk)
+			delete(m.requestorForMgmtResourcesPolicyRef, gvk)
 		}
 	case libsveltosv1beta1.FeatureHelm:
 		// No resources can be deployed in the management cluster because of helm

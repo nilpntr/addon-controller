@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/pkg/errors"
@@ -191,7 +192,7 @@ func (r *ClusterProfileReconciler) reconcileNormal(
 	// Get all clusters where deployment is required based on dependent ClusterProfile instances
 	depManager, err := dependencymanager.GetManagerInstance()
 	if err != nil {
-		return reconcile.Result{RequeueAfter: normalRequeueAfter}
+		return reconcile.Result{RequeueAfter: 100 * time.Millisecond}
 	}
 
 	// Get all clusters matching clusterSelector and ClusterRefs
@@ -251,6 +252,12 @@ func (r *ClusterProfileReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			handler.EnqueueRequestsFromMapFunc(r.requeueClusterProfileForSveltosCluster),
 			builder.WithPredicates(
 				predicates.SveltosClusterPredicates(mgr.GetLogger().WithValues("predicate", "sveltosclusterpredicate")),
+			),
+		).
+		Watches(&configv1beta1.ClusterSummary{},
+			handler.EnqueueRequestsFromMapFunc(requeueOwnerProfileForClusterSummary(configv1beta1.ClusterProfileKind)),
+			builder.WithPredicates(
+				ClusterSummaryForProfilePredicate(configv1beta1.ClusterProfileKind),
 			),
 		).
 		Build(r)

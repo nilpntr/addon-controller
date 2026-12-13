@@ -18,12 +18,16 @@ package controllers
 
 import (
 	"bytes"
+	"context"
 	"reflect"
 
 	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
@@ -124,4 +128,60 @@ func (DependenciesHashChangedPredicate) Update(e event.UpdateEvent) bool {
 	changed := !bytes.Equal(oldHash, newHash)
 
 	return changed
+}
+
+// ClusterSummaryForProfilePredicate triggers owning ClusterProfile/Profile reconciliation
+// immediately when a ClusterSummary is deleted (avoiding the 10s deleteRequeueAfter poll)
+// or transitions to fully Provisioned (avoiding the 10s per-wave MaxUpdate poll).
+func ClusterSummaryForProfilePredicate(ownerKind string) predicate.Funcs {
+	hasOwner := func(obj client.Object) bool {
+		if obj == nil {
+			return false
+		}
+		for _, ref := range obj.GetOwnerReferences() {
+			if ref.Kind == ownerKind {
+				return true
+			}
+		}
+		return false
+	}
+
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return hasOwner(e.Object)
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldCS, ok1 := e.ObjectOld.(*configv1beta1.ClusterSummary)
+			newCS, ok2 := e.ObjectNew.(*configv1beta1.ClusterSummary)
+			if !ok1 || !ok2 || !hasOwner(newCS) {
+				return false
+			}
+			return !isCluterSummaryProvisioned(oldCS) && isCluterSummaryProvisioned(newCS)
+		},
+	}
+}
+
+// requeueOwnerProfileForClusterSummary maps a ClusterSummary event to its owning
+// ClusterProfile or Profile reconcile request.
+func requeueOwnerProfileForClusterSummary(ownerKind string) handler.MapFunc {
+	return func(_ context.Context, obj client.Object) []reconcile.Request {
+		if obj == nil {
+			return nil
+		}
+		for _, ref := range obj.GetOwnerReferences() {
+			if ref.Kind != ownerKind {
+				continue
+			}
+			ns := ""
+			if ownerKind == configv1beta1.ProfileKind {
+				ns = obj.GetNamespace()
+			}
+			return []reconcile.Request{
+				{NamespacedName: types.NamespacedName{Namespace: ns, Name: ref.Name}},
+			}
+		}
+		return nil
+	}
 }

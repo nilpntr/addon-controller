@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -225,7 +226,7 @@ func (r *ProfileReconciler) reconcileNormal(
 
 	depManager, err := dependencymanager.GetManagerInstance()
 	if err != nil {
-		return reconcile.Result{RequeueAfter: normalRequeueAfter}
+		return reconcile.Result{RequeueAfter: 100 * time.Millisecond}
 	}
 
 	// Limit the search of matching cluster to the Profile namespace
@@ -286,6 +287,12 @@ func (r *ProfileReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			handler.EnqueueRequestsFromMapFunc(r.requeueProfileForSveltosCluster),
 			builder.WithPredicates(
 				predicates.SveltosClusterPredicates(mgr.GetLogger().WithValues("predicate", "sveltosclusterpredicate")),
+			),
+		).
+		Watches(&configv1beta1.ClusterSummary{},
+			handler.EnqueueRequestsFromMapFunc(requeueOwnerProfileForClusterSummary(configv1beta1.ProfileKind)),
+			builder.WithPredicates(
+				ClusterSummaryForProfilePredicate(configv1beta1.ProfileKind),
 			),
 		).
 		Build(r)
