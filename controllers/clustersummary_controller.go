@@ -155,19 +155,26 @@ type ClusterSummaryReconciler struct {
 	shardMu          sync.RWMutex
 	registeredShards map[string]string
 
-	// Tracks the highest ResourceVersion this reconciler wrote for each ClusterSummary.
-	// If a subsequent reconcile reads an older ResourceVersion from the informer cache,
-	// we refresh from managementClusterAPIReader to prevent stale-cache double-deploys
-	// or overwriting a newer Provisioned status back to Provisioning.
+	// Tracks the highest ResourceVersion this reconciler wrote for each ClusterSummary
+	// with a short TTL. If a subsequent reconcile reads an older ResourceVersion from
+	// the informer cache within the TTL, we refresh from managementClusterAPIReader to
+	// prevent stale-cache double-deploys while staying safe across etcd restores/resets.
 	rvMu          sync.Mutex
-	lastWrittenRV map[types.NamespacedName]uint64
+	lastWrittenRV map[types.NamespacedName]writtenRVRecord
 }
 
+type writtenRVRecord struct {
+	rv        uint64
+	expiresAt time.Time
+}
+
+const writtenRVTTL = 10 * time.Second
+
 // EnqueueClusterSummary enqueues a ClusterSummary for immediate reconciliation via the
-// in-memory GenericEvents channel when configured.
-func (r *ClusterSummaryReconciler) EnqueueClusterSummary(namespace, name string) {
+// in-memory GenericEvents channel when configured. Returns true if the event was accepted.
+func (r *ClusterSummaryReconciler) EnqueueClusterSummary(namespace, name string) bool {
 	if r.GenericEvents == nil || name == "" {
-		return
+		return false
 	}
 	ev := event.GenericEvent{
 		Object: &configv1beta1.ClusterSummary{
@@ -179,7 +186,9 @@ func (r *ClusterSummaryReconciler) EnqueueClusterSummary(namespace, name string)
 	}
 	select {
 	case r.GenericEvents <- ev:
+		return true
 	default:
+		return false
 	}
 }
 
@@ -253,6 +262,7 @@ func (r *ClusterSummaryReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	clusterSummary := &configv1beta1.ClusterSummary{}
 	if err := r.Get(ctx, req.NamespacedName, clusterSummary); err != nil {
 		if apierrors.IsNotFound(err) {
+			r.clearWrittenRV(req.NamespacedName)
 			return reconcile.Result{}, nil
 		}
 		logger.Error(err, "Failed to fetch clusterSummary")
@@ -266,6 +276,7 @@ func (r *ClusterSummaryReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		if freshErr := managementClusterAPIReader.Get(ctx, req.NamespacedName, fresh); freshErr == nil {
 			clusterSummary = fresh
 		} else if apierrors.IsNotFound(freshErr) {
+			r.clearWrittenRV(req.NamespacedName)
 			return reconcile.Result{}, nil
 		}
 	}
@@ -2068,12 +2079,14 @@ func (r *ClusterSummaryReconciler) recordWrittenRV(key types.NamespacedName, rv 
 	if err != nil || parsed == 0 {
 		return
 	}
+	now := time.Now()
 	r.rvMu.Lock()
 	if r.lastWrittenRV == nil {
-		r.lastWrittenRV = make(map[types.NamespacedName]uint64)
+		r.lastWrittenRV = make(map[types.NamespacedName]writtenRVRecord)
 	}
-	if parsed > r.lastWrittenRV[key] {
-		r.lastWrittenRV[key] = parsed
+	cur := r.lastWrittenRV[key]
+	if parsed >= cur.rv || now.After(cur.expiresAt) {
+		r.lastWrittenRV[key] = writtenRVRecord{rv: parsed, expiresAt: now.Add(writtenRVTTL)}
 	}
 	r.rvMu.Unlock()
 }
@@ -2083,10 +2096,16 @@ func (r *ClusterSummaryReconciler) isStaleRV(key types.NamespacedName, rv string
 	if err != nil || parsed == 0 {
 		return false
 	}
+	now := time.Now()
 	r.rvMu.Lock()
-	expected := r.lastWrittenRV[key]
+	rec, ok := r.lastWrittenRV[key]
+	if ok && now.After(rec.expiresAt) {
+		delete(r.lastWrittenRV, key)
+		r.rvMu.Unlock()
+		return false
+	}
 	r.rvMu.Unlock()
-	return expected > 0 && parsed < expected
+	return ok && rec.rv > 0 && parsed < rec.rv
 }
 
 func (r *ClusterSummaryReconciler) clearWrittenRV(key types.NamespacedName) {
@@ -2129,6 +2148,17 @@ func (r *ClusterSummaryReconciler) refreshInternalState(ctx context.Context,
 	if err := r.deleteChartMap(ctx, clusterSummaryScope, logger); err != nil {
 		return err
 	}
+
+	// Evict shard cache entry when this cluster moves off our shard so that if it later
+	// returns to this shard, updateClusterShardPair re-registers with the shared ConfigMap
+	// and detects any shard transition.
+	cs := clusterSummaryScope.ClusterSummary
+	clusterKey := fmt.Sprintf("%s/%s/%s", cs.Spec.ClusterType, cs.Spec.ClusterNamespace, cs.Spec.ClusterName)
+	r.shardMu.Lock()
+	if r.registeredShards != nil {
+		delete(r.registeredShards, clusterKey)
+	}
+	r.shardMu.Unlock()
 
 	clusterInfo := &corev1.ObjectReference{
 		Namespace: clusterSummaryScope.ClusterSummary.Spec.ClusterNamespace,
@@ -2390,8 +2420,7 @@ func (r *ClusterSummaryReconciler) retriggerClusterSummaries(ctx context.Context
 		}
 
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("prerequisite provisioned. Requeuing ClusterSummary %s", keys[i]))
-		if r.GenericEvents != nil {
-			r.EnqueueClusterSummary(keys[i].Namespace, keys[i].Name)
+		if r.EnqueueClusterSummary(keys[i].Namespace, keys[i].Name) {
 			continue
 		}
 		r.setRetriggerAnnotation(ctx, clusterSummary, logger)
@@ -2421,8 +2450,7 @@ func (r *ClusterSummaryReconciler) requeuePrerequisites(ctx context.Context,
 
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("dependent removed. Requeuing ClusterSummary %s", keys[i]))
 		r.expireDeletedInstance(keys[i])
-		if r.GenericEvents != nil {
-			r.EnqueueClusterSummary(keys[i].Namespace, keys[i].Name)
+		if r.EnqueueClusterSummary(keys[i].Namespace, keys[i].Name) {
 			continue
 		}
 		r.setRetriggerAnnotation(ctx, prerequisite, logger)

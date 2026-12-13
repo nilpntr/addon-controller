@@ -134,11 +134,13 @@ func (r *ProfileReconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ 
 	profile := &configv1beta1.Profile{}
 	if err := r.Get(ctx, req.NamespacedName, profile); err != nil {
 		if apierrors.IsNotFound(err) {
+			setProfileHasMaxUpdate(configv1beta1.ProfileKind, req.Namespace, req.Name, false)
 			return reconcile.Result{}, nil
 		}
 		logger.Error(err, "Failed to fetch Profile")
 		return reconcile.Result{}, fmt.Errorf("failed to fetch Profile %s: %w", req.NamespacedName, err)
 	}
+	setProfileHasMaxUpdate(configv1beta1.ProfileKind, profile.Namespace, profile.Name, profile.Spec.MaxUpdate != nil)
 
 	// limit all references to be in the namespace
 	r.limitReferencesToNamespace(profile)

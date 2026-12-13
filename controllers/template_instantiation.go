@@ -15,7 +15,9 @@ package controllers
 
 import (
 	"bytes"
+	"container/list"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"reflect"
 	"strings"
@@ -158,19 +160,28 @@ func instantiateGenericField(ctx context.Context, config *rest.Config, c client.
 	return result, nil
 }
 
-const maxCachedTemplates = 1024
+const (
+	maxCachedTemplates   = 1024
+	maxCacheableTemplate = 256 * 1024
+)
+
+type tmplLRUEntry struct {
+	key  tmplCacheKey
+	tmpl *template.Template
+}
 
 var (
-	baseFuncMapOnce     sync.Once
-	baseTextFuncMap     template.FuncMap
-	baseHTMLFuncMap     template.FuncMap
-	tmplCacheMu         sync.RWMutex
-	compiledTmplCache   = make(map[tmplCacheKey]*template.Template)
+	baseFuncMapOnce   sync.Once
+	baseTextFuncMap   template.FuncMap
+	baseHTMLFuncMap   template.FuncMap
+	tmplCacheMu       sync.Mutex
+	compiledTmplCache = make(map[tmplCacheKey]*list.Element)
+	compiledTmplLRU   = list.New()
 )
 
 type tmplCacheKey struct {
 	textMode bool
-	body     string
+	bodyHash [32]byte
 }
 
 func getBaseFuncMap(textMode bool) template.FuncMap {
@@ -206,17 +217,30 @@ var staticStubFuncs = template.FuncMap{
 	"chainSetField":    func(map[string]interface{}, string, any) map[string]interface{} { return nil },
 }
 
-func getCompiledTemplate(templateName string, textMode bool, body string) (*template.Template, error) {
-	key := tmplCacheKey{textMode: textMode, body: body}
-	tmplCacheMu.RLock()
-	if cached, ok := compiledTmplCache[key]; ok {
-		tmplCacheMu.RUnlock()
-		return cached, nil
+func getCompiledTemplate(_ string, textMode bool, body string) (*template.Template, error) {
+	// Always parse with a constant template name so the first caller's cluster namespace/name
+	// is never baked into cached parse metadata and surfaced in another tenant's errors.
+	const canonicalName = "sveltos-template"
+	if len(body) > maxCacheableTemplate {
+		return template.New(canonicalName).
+			Option("missingkey=error").
+			Funcs(getBaseFuncMap(textMode)).
+			Funcs(staticStubFuncs).
+			Parse(body)
 	}
-	tmplCacheMu.RUnlock()
+
+	key := tmplCacheKey{textMode: textMode, bodyHash: sha256.Sum256([]byte(body))}
+	tmplCacheMu.Lock()
+	if elem, ok := compiledTmplCache[key]; ok {
+		compiledTmplLRU.MoveToFront(elem)
+		t := elem.Value.(*tmplLRUEntry).tmpl
+		tmplCacheMu.Unlock()
+		return t, nil
+	}
+	tmplCacheMu.Unlock()
 
 	base := getBaseFuncMap(textMode)
-	t, err := template.New(templateName).
+	t, err := template.New(canonicalName).
 		Option("missingkey=error").
 		Funcs(base).
 		Funcs(staticStubFuncs).
@@ -226,13 +250,22 @@ func getCompiledTemplate(templateName string, textMode bool, body string) (*temp
 	}
 
 	tmplCacheMu.Lock()
-	if len(compiledTmplCache) >= maxCachedTemplates {
-		for k := range compiledTmplCache {
-			delete(compiledTmplCache, k)
+	if elem, ok := compiledTmplCache[key]; ok {
+		compiledTmplLRU.MoveToFront(elem)
+		t = elem.Value.(*tmplLRUEntry).tmpl
+		tmplCacheMu.Unlock()
+		return t, nil
+	}
+	for compiledTmplLRU.Len() >= maxCachedTemplates {
+		oldest := compiledTmplLRU.Back()
+		if oldest == nil {
 			break
 		}
+		compiledTmplLRU.Remove(oldest)
+		delete(compiledTmplCache, oldest.Value.(*tmplLRUEntry).key)
 	}
-	compiledTmplCache[key] = t
+	elem := compiledTmplLRU.PushFront(&tmplLRUEntry{key: key, tmpl: t})
+	compiledTmplCache[key] = elem
 	tmplCacheMu.Unlock()
 	return t, nil
 }
@@ -516,7 +549,7 @@ func instantiateTemplateValues(ctx context.Context, config *rest.Config, c clien
 	buffer.Grow(len(values))
 
 	if err := execTmpl.Execute(&buffer, objects); err != nil {
-		return "", fmt.Errorf("error executing template %q: %w", values, err)
+		return "", fmt.Errorf("error executing template %s: %w", templateName, err)
 	}
 	instantiatedValues := buffer.String()
 

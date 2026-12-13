@@ -418,8 +418,8 @@ func initFlags(fs *pflag.FlagSet) {
 
 	fs.StringVar(&otelEndpoint, "otel-endpoint", "",
 		"OTLP gRPC endpoint for OpenTelemetry traces (e.g. localhost:4317). Disabled when empty.")
-	fs.BoolVar(&otelInsecure, "otel-insecure", true,
-		"Use insecure gRPC connection for OTLP trace export.")
+	fs.BoolVar(&otelInsecure, "otel-insecure", false,
+		"Use insecure (non-TLS) gRPC connection for OTLP trace export (defaults to false).")
 	fs.StringVar(&otelTraceFile, "otel-trace-file", "",
 		"Write OpenTelemetry spans as NDJSON to this file path (useful for local/cluster benchmarking).")
 	fs.Float64Var(&otelSampleRatio, "otel-sample-ratio", 1.0,

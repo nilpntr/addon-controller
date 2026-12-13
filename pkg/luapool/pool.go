@@ -14,16 +14,23 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package luapool provides a compiled Lua bytecode (*lua.FunctionProto) cache
-// and a sync.Pool of pre-initialized sandboxed gopher-lua VMs (*lua.LState).
+// Package luapool provides a bounded LRU cache of immutable compiled Lua bytecode
+// (*lua.FunctionProto) and a safe helper for creating fresh, sandboxed, context-bounded
+// gopher-lua VMs (*lua.LState) per execution.
 //
-// This eliminates repeated stdlib opening, module registration, and Lua script
-// lexing/parsing/compilation on every template instantiation and health check.
+// Security note: *lua.LState instances are NEVER pooled across executions because a Lua
+// script can mutate _G, metatables, package.loaded, or upvalues and exfiltrate or poison
+// another tenant's execution. Compiled *lua.FunctionProto values are immutable bytecode
+// and safe to share across isolated VMs.
 package luapool
 
 import (
+	"container/list"
+	"context"
+	"crypto/sha256"
 	"strings"
 	"sync"
+	"time"
 
 	lua "github.com/yuin/gopher-lua"
 	"github.com/yuin/gopher-lua/parse"
@@ -31,30 +38,44 @@ import (
 	sveltoslua "github.com/projectsveltos/libsveltos/lib/lua"
 )
 
-const maxCachedProtos = 1024
-
-var (
-	protoMu    sync.RWMutex
-	protoCache = make(map[string]*lua.FunctionProto)
-
-	poolsMu sync.RWMutex
-	pools   = make(map[poolKey]*sync.Pool)
+const (
+	maxCachedProtos    = 1024
+	maxCacheableScript = 256 * 1024 // 256 KiB cap prevents single huge script from pinning memory
+	defaultLuaTimeout  = 10 * time.Second
 )
 
-type poolKey struct {
-	callStackSize int
-	registrySize  int
+type protoEntry struct {
+	key   [32]byte
+	proto *lua.FunctionProto
 }
 
-// Compile returns a cached compiled *lua.FunctionProto for script.
-// FunctionProto is immutable and safe to execute concurrently across distinct LStates.
+var (
+	protoMu    sync.Mutex
+	protoMap   = make(map[[32]byte]*list.Element, 64)
+	protoLRU   = list.New()
+)
+
+// Compile returns a cached immutable compiled *lua.FunctionProto for script.
+// FunctionProto is safe to execute concurrently across distinct isolated LStates.
 func Compile(script string) (*lua.FunctionProto, error) {
-	protoMu.RLock()
-	if proto, ok := protoCache[script]; ok {
-		protoMu.RUnlock()
+	if len(script) > maxCacheableScript {
+		chunk, err := parse.Parse(strings.NewReader(script), "<script>")
+		if err != nil {
+			return nil, err
+		}
+		return lua.Compile(chunk, "<script>")
+	}
+
+	key := sha256.Sum256([]byte(script))
+
+	protoMu.Lock()
+	if elem, ok := protoMap[key]; ok {
+		protoLRU.MoveToFront(elem)
+		proto := elem.Value.(*protoEntry).proto
+		protoMu.Unlock()
 		return proto, nil
 	}
-	protoMu.RUnlock()
+	protoMu.Unlock()
 
 	chunk, err := parse.Parse(strings.NewReader(script), "<script>")
 	if err != nil {
@@ -66,75 +87,66 @@ func Compile(script string) (*lua.FunctionProto, error) {
 	}
 
 	protoMu.Lock()
-	if len(protoCache) >= maxCachedProtos {
-		for k := range protoCache {
-			delete(protoCache, k)
+	if elem, ok := protoMap[key]; ok {
+		protoLRU.MoveToFront(elem)
+		proto = elem.Value.(*protoEntry).proto
+		protoMu.Unlock()
+		return proto, nil
+	}
+	for protoLRU.Len() >= maxCachedProtos {
+		oldest := protoLRU.Back()
+		if oldest == nil {
 			break
 		}
+		protoLRU.Remove(oldest)
+		delete(protoMap, oldest.Value.(*protoEntry).key)
 	}
-	protoCache[script] = proto
+	elem := protoLRU.PushFront(&protoEntry{key: key, proto: proto})
+	protoMap[key] = elem
 	protoMu.Unlock()
 	return proto, nil
 }
 
-func getPool(opts lua.Options) *sync.Pool {
-	k := poolKey{
-		callStackSize: opts.CallStackSize,
-		registrySize:  opts.RegistrySize,
-	}
-	poolsMu.RLock()
-	p, ok := pools[k]
-	poolsMu.RUnlock()
-	if ok {
-		return p
-	}
-
-	poolsMu.Lock()
-	defer poolsMu.Unlock()
-	if p, ok := pools[k]; ok {
-		return p
-	}
-	p = &sync.Pool{
-		New: func() any {
-			var l *lua.LState
-			if opts.CallStackSize == 0 && opts.RegistrySize == 0 {
-				l = sveltoslua.NewSandboxedState()
-			} else {
-				l = sveltoslua.NewSandboxedState(opts)
-			}
-			sveltoslua.LoadModulesAndRegisterMethods(l)
-			return l
-		},
-	}
-	pools[k] = p
-	return p
-}
-
-// Acquire returns a pre-initialized sandboxed *lua.LState with Sveltos modules loaded.
-// Call Release(l, opts, ok) when done; pass ok=false if the VM encountered an error
-// so a potentially dirty state is closed instead of returned to the pool.
+// Acquire creates a fresh, isolated, sandboxed *lua.LState with Sveltos modules loaded
+// and a default execution timeout context to prevent infinite-loop worker DoS.
+// Always call Release(l, opts, ok) when done (which closes the state).
 func Acquire(opts lua.Options) *lua.LState {
-	l := getPool(opts).Get().(*lua.LState)
-	l.SetTop(0)
+	l, _ := AcquireWithContext(context.Background(), opts)
 	return l
 }
 
-// Release returns l to the pool after clearing transient globals and stack,
-// or closes l if healthy is false.
-func Release(l *lua.LState, opts lua.Options, healthy bool) {
+// AcquireWithContext creates a fresh, isolated, sandboxed *lua.LState bound to ctx
+// (enforcing defaultLuaTimeout when ctx has no shorter deadline) and returns the state
+// along with a cancel function that must be invoked after Release.
+func AcquireWithContext(ctx context.Context, opts lua.Options) (*lua.LState, context.CancelFunc) {
+	var l *lua.LState
+	if opts.CallStackSize == 0 && opts.RegistrySize == 0 {
+		l = sveltoslua.NewSandboxedState()
+	} else {
+		l = sveltoslua.NewSandboxedState(opts)
+	}
+	sveltoslua.LoadModulesAndRegisterMethods(l)
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		ctx, cancel = context.WithTimeout(ctx, defaultLuaTimeout)
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+	}
+	l.SetContext(ctx)
+	return l, cancel
+}
+
+// Release closes l so no mutable VM state (globals, metatables, package.loaded) can
+// ever leak across executions or tenants.
+func Release(l *lua.LState, _ lua.Options, _ bool) {
 	if l == nil {
 		return
 	}
-	if !healthy {
-		l.Close()
-		return
-	}
-	l.SetTop(0)
-	l.SetGlobal("evaluate", lua.LNil)
-	l.SetGlobal("resources", lua.LNil)
-	l.SetGlobal("obj", lua.LNil)
-	l.SetGlobal("metrics", lua.LNil)
-	getPool(opts).Put(l)
+	l.Close()
 }
 
 // LoadProto executes a cached compiled FunctionProto inside l.

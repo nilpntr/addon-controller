@@ -27,6 +27,8 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/restmapper"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/projectsveltos/addon-controller/lib/clusterops"
 )
 
 var (
@@ -63,6 +65,7 @@ func SetManagementClusterAccess(c client.Client, config *rest.Config, dc *discov
 // functions managing the groups is used.
 func SetManagementClusterAPIReader(reader client.Reader) {
 	managementClusterAPIReader = reader
+	clusterops.SetClusterConfigurationAPIReader(reader)
 	resetDriftDetectionAssigner()
 }
 

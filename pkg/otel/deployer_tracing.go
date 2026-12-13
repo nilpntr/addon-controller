@@ -131,8 +131,9 @@ func (d *InstrumentedDeployer) Deploy(
 		err := f(execCtx, c, ns, name, app, fID, cType, opts, logger)
 		finishTime := time.Now()
 		if err != nil {
-			execSpan.RecordError(err)
-			execSpan.SetStatus(codes.Error, err.Error())
+			msg := sanitizeErrorMessage(err)
+			execSpan.SetStatus(codes.Error, msg)
+			execSpan.SetAttributes(attribute.String("error.message", msg))
 		} else {
 			execSpan.SetStatus(codes.Ok, "")
 		}

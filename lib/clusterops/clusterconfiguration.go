@@ -18,19 +18,55 @@ package clusterops
 
 import (
 	"context"
+	"hash/fnv"
 	"strings"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
-	"sigs.k8s.io/cluster-api/util"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 )
+
+const ccLockShards = 256
+
+var (
+	ccLocks       [ccLockShards]sync.Mutex
+	ccAPIReaderMu sync.RWMutex
+	ccAPIReader   client.Reader
+)
+
+// SetClusterConfigurationAPIReader registers an uncached API reader used on conflict
+// retries inside UpdateClusterConfiguration so retries never re-read a stale informer cache.
+func SetClusterConfigurationAPIReader(r client.Reader) {
+	ccAPIReaderMu.Lock()
+	ccAPIReader = r
+	ccAPIReaderMu.Unlock()
+}
+
+func getCCAPIReader() client.Reader {
+	ccAPIReaderMu.RLock()
+	r := ccAPIReader
+	ccAPIReaderMu.RUnlock()
+	return r
+}
+
+// LockClusterConfiguration acquires an in-process per-ClusterConfiguration striped mutex
+// to serialize concurrent profile reconcilers and deployer workers mutating the same
+// ClusterConfiguration, eliminating 409 conflict storms.
+func LockClusterConfiguration(namespace, name string) func() {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(namespace))
+	_, _ = h.Write([]byte{'/'})
+	_, _ = h.Write([]byte(name))
+	idx := h.Sum32() % ccLockShards
+	ccLocks[idx].Lock()
+	return func() { ccLocks[idx].Unlock() }
+}
 
 // No action in DryRun mode.
 func UpdateClusterConfiguration(ctx context.Context, c client.Client, isDryRun, clean bool,
@@ -43,13 +79,25 @@ func UpdateClusterConfiguration(ctx context.Context, c client.Client, isDryRun, 
 		return nil
 	}
 
+	ccName := getClusterConfigurationName(clusterName, clusterType)
+	unlock := LockClusterConfiguration(clusterNamespace, ccName)
+	defer unlock()
+
+	attempt := 0
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		reader := client.Reader(c)
+		if attempt > 0 {
+			if live := getCCAPIReader(); live != nil {
+				reader = live
+			}
+		}
+		attempt++
 		// Get ClusterConfiguration for managed Cluster
 		clusterConfiguration := &configv1beta1.ClusterConfiguration{}
-		err := c.Get(ctx,
+		err := reader.Get(ctx,
 			types.NamespacedName{
 				Namespace: clusterNamespace,
-				Name:      getClusterConfigurationName(clusterName, clusterType),
+				Name:      ccName,
 			},
 			clusterConfiguration)
 		if err != nil {
@@ -122,13 +170,10 @@ func updateClusterProfileResources(ctx context.Context, c client.Client, profile
 		)
 	}
 
-	clusterConfiguration.OwnerReferences = util.EnsureOwnerRef(clusterConfiguration.OwnerReferences,
-		objectRefToOwnerRef(profileRef))
-
 	return c.Status().Update(ctx, clusterConfiguration)
 }
 
-func updateProfileResources(ctx context.Context, c client.Client, profileRef *corev1.ObjectReference,
+func updateProfileResources(ctx context.Context, c client.Client, _ *corev1.ObjectReference,
 	clusterConfiguration *configv1beta1.ClusterConfiguration, index int,
 	featureID libsveltosv1beta1.FeatureID, policyDeployed []configv1beta1.DeployedResource,
 	chartDeployed []configv1beta1.Chart) error {
@@ -167,24 +212,5 @@ func updateProfileResources(ctx context.Context, c client.Client, profileRef *co
 		)
 	}
 
-	clusterConfiguration.OwnerReferences = util.EnsureOwnerRef(clusterConfiguration.OwnerReferences,
-		objectRefToOwnerRef(profileRef))
-
 	return c.Status().Update(ctx, clusterConfiguration)
-}
-
-func objectRefToOwnerRef(objRef *corev1.ObjectReference) metav1.OwnerReference {
-	// Controller and BlockOwnerDeletion are set to nil/false by default
-	// Set these appropriately for your use case
-	controller := false
-	blockOwnerDeletion := false
-
-	return metav1.OwnerReference{
-		APIVersion:         objRef.APIVersion,
-		Kind:               objRef.Kind,
-		Name:               objRef.Name,
-		UID:                objRef.UID,
-		Controller:         &controller,
-		BlockOwnerDeletion: &blockOwnerDeletion,
-	}
 }

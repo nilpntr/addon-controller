@@ -31,6 +31,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"text/template"
 
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
@@ -65,10 +66,15 @@ import (
 )
 
 const (
-	permission0600 = 0600
-	permission0755 = 0755
-	maxSize        = int64(20 * 1024 * 1024)
+	permission0600   = 0600
+	permission0755   = 0755
+	maxSize          = int64(20 * 1024 * 1024)
+	maxTotalTarBytes = int64(256 * 1024 * 1024)
 )
+
+// kustomizeRenderMutex serializes krusty.Kustomizer.Run because kyaml v0.21.2
+// resets process-global openapi schema maps without internal locking on every Run.
+var kustomizeRenderMutex sync.Mutex
 
 // buildKustomization wraps krusty.MakeKustomizer with the following settings:
 // - load files from outside the kustomization.yaml root
@@ -84,6 +90,8 @@ func buildKustomization(fs filesys.FileSystem, dirPath string) (res resmap.ResMa
 	}
 
 	k := krusty.MakeKustomizer(buildOptions)
+	kustomizeRenderMutex.Lock()
+	defer kustomizeRenderMutex.Unlock()
 	return k.Run(fs, dirPath)
 }
 
@@ -1212,12 +1220,14 @@ func deployKustomizeResources(ctx context.Context, c client.Client, remoteRestCo
 		Namespace: kustomizationRef.Namespace,
 		Name:      kustomizationRef.Name,
 	}
-	localReports, err = deployUnstructured(ctx, true, localConfig, c, objectsToDeployLocally,
-		ref, kustomizationRef.Tier, kustomizationRef.SkipNamespaceCreation, kustomizationRef.Force,
-		libsveltosv1beta1.FeatureKustomize, dCtx.clusterSummary, []string{}, logger)
-	if err != nil {
-		logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to deploy to management cluster %v", err))
-		return localReports, nil, err
+	if len(objectsToDeployLocally) > 0 {
+		localReports, err = deployUnstructured(ctx, true, localConfig, c, objectsToDeployLocally,
+			ref, kustomizationRef.Tier, kustomizationRef.SkipNamespaceCreation, kustomizationRef.Force,
+			libsveltosv1beta1.FeatureKustomize, dCtx.clusterSummary, []string{}, logger)
+		if err != nil {
+			logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to deploy to management cluster %v", err))
+			return localReports, nil, err
+		}
 	}
 
 	// No restConfig for the managed cluster: either the SveltosCluster is in pull mode or the ClusterSummary
@@ -1458,6 +1468,9 @@ func extractTarGz(src, dest string) error {
 	}
 
 	tarReader := archivetar.NewReader(tarSource)
+	cleanDest := filepath.Clean(dest)
+	destPrefix := cleanDest + string(filepath.Separator)
+	var totalExtracted int64
 
 	// Iterate over each file in the tarball and extract it to the destination
 	for {
@@ -1473,8 +1486,8 @@ func extractTarGz(src, dest string) error {
 			continue
 		}
 
-		target := filepath.Join(dest, filepath.Clean(header.Name))
-		if !strings.HasPrefix(target, dest) {
+		target := filepath.Join(cleanDest, filepath.Clean(header.Name))
+		if target != cleanDest && !strings.HasPrefix(target, destPrefix) {
 			return fmt.Errorf("tar archive entry %q is outside of destination directory", header.Name)
 		}
 
@@ -1484,15 +1497,28 @@ func extractTarGz(src, dest string) error {
 				return err
 			}
 		case archivetar.TypeReg:
+			remaining := maxTotalTarBytes - totalExtracted
+			if remaining <= 0 {
+				return fmt.Errorf("tar archive exceeded maximum extracted size (%d bytes)", maxTotalTarBytes)
+			}
+			limit := min(maxSize, remaining)
 			//nolint: gosec // OK
-			file, err := os.OpenFile(target, os.O_CREATE|os.O_RDWR, os.FileMode(header.Mode))
+			file, err := os.OpenFile(target, os.O_CREATE|os.O_RDWR|os.O_TRUNC, os.FileMode(header.Mode))
 			if err != nil {
 				return err
 			}
-			if _, err := io.Copy(file, io.LimitReader(tarReader, maxSize)); err != nil {
+			written, err := io.Copy(file, io.LimitReader(tarReader, limit+1))
+			closeErr := file.Close()
+			if err != nil {
 				return err
 			}
-			file.Close()
+			if closeErr != nil {
+				return closeErr
+			}
+			if written > limit {
+				return fmt.Errorf("tar archive entry %q exceeded maximum extracted size", header.Name)
+			}
+			totalExtracted += written
 		}
 	}
 
@@ -1516,7 +1542,7 @@ func instantiateResourceWithSubstituteValues(templateName string, resource []byt
 	buffer.Grow(len(resource))
 
 	if err := tmpl.Execute(&buffer, substituteValues); err != nil {
-		return nil, fmt.Errorf("error executing template %q: %w", resource, err)
+		return nil, fmt.Errorf("error executing template %s: %w", templateName, err)
 	}
 	instantiatedValues := buffer.Bytes()
 

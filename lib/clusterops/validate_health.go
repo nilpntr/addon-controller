@@ -31,6 +31,7 @@ import (
 	lua "github.com/yuin/gopher-lua"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -622,6 +623,14 @@ func fetchResources(ctx context.Context, remoteConfig *rest.Config, check *libsv
 
 	list, err := d.Resource(resourceId).List(ctx, options)
 	if err != nil {
+		// If a CRD was deleted after discovery was cached, force a discovery reset
+		// and treat a vanished GVK as no resources instead of failing permanently.
+		if apierrors.IsNotFound(err) {
+			entry.ForceResetDiscovery()
+			if _, reErr := entry.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version); reErr != nil && meta.IsNoMatchError(reErr) {
+				return nil, nil
+			}
+		}
 		return nil, err
 	}
 
@@ -687,10 +696,11 @@ func isHealthyBasedOnLua(resource *unstructured.Unstructured, script string,
 		return false, "", err
 	}
 
-	l := luapool.Acquire(lua.Options{})
+	l, cancelLua := luapool.AcquireWithContext(context.Background(), lua.Options{})
 	vmHealthy := false
 	defer func() {
 		luapool.Release(l, lua.Options{}, vmHealthy)
+		cancelLua()
 	}()
 
 	// Always inject a metrics table so scripts can safely reference metrics["x"]

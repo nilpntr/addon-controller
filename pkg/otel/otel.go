@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -88,14 +89,48 @@ func StartSpan(ctx context.Context, name string, attrs ...attribute.KeyValue) (c
 	return Tracer().Start(ctx, name)
 }
 
-// EndSpan records any error on span and ends it.
+const maxErrorMessageLen = 256
+
+// sanitizeErrorMessage caps error messages exported to OpenTelemetry spans so large
+// rendered templates or sensitive payloads are never exported verbatim.
+func sanitizeErrorMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if len(msg) > maxErrorMessageLen {
+		msg = msg[:maxErrorMessageLen] + "...[truncated]"
+	}
+	return msg
+}
+
+// sanitizeURLPath redacts Secret names from Kubernetes API URL paths before recording
+// them as OpenTelemetry span attributes.
+func sanitizeURLPath(p string) string {
+	const seg = "/secrets/"
+	idx := strings.Index(p, seg)
+	if idx < 0 {
+		return p
+	}
+	rest := p[idx+len(seg):]
+	if rest == "" {
+		return p
+	}
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		return p[:idx+len(seg)] + ":redacted" + rest[slash:]
+	}
+	return p[:idx+len(seg)] + ":redacted"
+}
+
+// EndSpan records any error on span (sanitized/truncated) and ends it.
 func EndSpan(span trace.Span, err error) {
 	if !tracingEnabled.Load() || span == nil {
 		return
 	}
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		msg := sanitizeErrorMessage(err)
+		span.SetStatus(codes.Error, msg)
+		span.SetAttributes(attribute.String("error.message", msg))
 	} else {
 		span.SetStatus(codes.Ok, "")
 	}
@@ -214,9 +249,10 @@ type FileSpanExporter struct {
 	closed bool
 }
 
-// NewFileSpanExporter creates or truncates path for NDJSON span output.
+// NewFileSpanExporter creates or truncates path for NDJSON span output,
+// refusing to follow symlinks (O_NOFOLLOW) and using 0600 permissions.
 func NewFileSpanExporter(path string) (*FileSpanExporter, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -325,14 +361,15 @@ func (t *k8sTracingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		trace.WithAttributes(
 			attribute.String("k8s.cluster_role", t.clusterRole),
 			attribute.String("http.method", req.Method),
-			attribute.String("url.path", path),
+			attribute.String("url.path", sanitizeURLPath(path)),
 			attribute.Bool("k8s.is_discovery", isDiscovery),
 		),
 	)
 	resp, err := t.base.RoundTrip(req.WithContext(ctx))
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		msg := sanitizeErrorMessage(err)
+		span.SetStatus(codes.Error, msg)
+		span.SetAttributes(attribute.String("error.message", msg))
 		span.End()
 		return resp, err
 	}

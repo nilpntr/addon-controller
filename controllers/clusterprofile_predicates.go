@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"reflect"
+	"sync"
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/types"
@@ -130,35 +131,66 @@ func (DependenciesHashChangedPredicate) Update(e event.UpdateEvent) bool {
 	return changed
 }
 
+// profilesWithMaxUpdate tracks owning ClusterProfile/Profile keys whose Spec.MaxUpdate is set.
+// When MaxUpdate is nil, ClusterSummary Provisioned transitions do not advance any rollout wave,
+// so ClusterSummaryForProfilePredicate skips them to avoid redundant ClusterProfile reconciles.
+var profilesWithMaxUpdate sync.Map // key: "<Kind>/<ns>/<name>" -> struct{}
+
+func profileMaxUpdateKey(kind, namespace, name string) string {
+	return kind + "/" + namespace + "/" + name
+}
+
+func setProfileHasMaxUpdate(kind, namespace, name string, hasMaxUpdate bool) {
+	k := profileMaxUpdateKey(kind, namespace, name)
+	if hasMaxUpdate {
+		profilesWithMaxUpdate.Store(k, struct{}{})
+	} else {
+		profilesWithMaxUpdate.Delete(k)
+	}
+}
+
 // ClusterSummaryForProfilePredicate triggers owning ClusterProfile/Profile reconciliation
 // immediately when a ClusterSummary is deleted (avoiding the 10s deleteRequeueAfter poll)
-// or transitions to fully Provisioned (avoiding the 10s per-wave MaxUpdate poll).
+// or transitions to fully Provisioned for a profile with MaxUpdate set (avoiding the 10s wave poll).
 func ClusterSummaryForProfilePredicate(ownerKind string) predicate.Funcs {
-	hasOwner := func(obj client.Object) bool {
+	ownerName := func(obj client.Object) (string, bool) {
 		if obj == nil {
-			return false
+			return "", false
 		}
 		for _, ref := range obj.GetOwnerReferences() {
 			if ref.Kind == ownerKind {
-				return true
+				return ref.Name, true
 			}
 		}
-		return false
+		return "", false
 	}
 
 	return predicate.Funcs{
 		CreateFunc:  func(event.CreateEvent) bool { return false },
 		GenericFunc: func(event.GenericEvent) bool { return false },
 		DeleteFunc: func(e event.DeleteEvent) bool {
-			return hasOwner(e.Object)
+			_, ok := ownerName(e.Object)
+			return ok
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			oldCS, ok1 := e.ObjectOld.(*configv1beta1.ClusterSummary)
 			newCS, ok2 := e.ObjectNew.(*configv1beta1.ClusterSummary)
-			if !ok1 || !ok2 || !hasOwner(newCS) {
+			if !ok1 || !ok2 {
 				return false
 			}
-			return !isCluterSummaryProvisioned(oldCS) && isCluterSummaryProvisioned(newCS)
+			name, ok := ownerName(newCS)
+			if !ok {
+				return false
+			}
+			if isCluterSummaryProvisioned(oldCS) || !isCluterSummaryProvisioned(newCS) {
+				return false
+			}
+			ns := ""
+			if ownerKind == configv1beta1.ProfileKind {
+				ns = newCS.GetNamespace()
+			}
+			_, hasMaxUpdate := profilesWithMaxUpdate.Load(profileMaxUpdateKey(ownerKind, ns, name))
+			return hasMaxUpdate
 		},
 	}
 }

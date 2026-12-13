@@ -20,13 +20,16 @@ limitations under the License.
 // Compared to libsveltos/lib/deployer:
 //   - Workers wake immediately via sync.Cond instead of sleeping 1s between jobs.
 //   - dirty, inProgress, and queued lookups are O(1) map operations instead of O(N) slice scans.
-//   - Fast features (Resources, Kustomize) are prioritized ahead of slow Helm jobs so
-//     long-running Helm releases cannot head-of-line block fast deployments.
+//   - Fast features (Resources, Kustomize) are prioritized ahead of slow Helm jobs with
+//     weighted fairness so Helm jobs are never starved under continuous fast-lane load.
+//   - Re-submissions while a job is in progress preserve the latest handler/options and
+//     deduplicate identical configurationHash submissions to prevent duplicate runs.
 //   - An optional OnComplete callback notifies reconcilers immediately when a job
 //     finishes, eliminating the 10-second polling delay.
 package fastdeployer
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sync"
@@ -38,6 +41,14 @@ import (
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/deployer"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
+)
+
+const (
+	// fastBurstLimit caps consecutive fast-lane pops when slowQueue is non-empty,
+	// preventing Helm jobs from ever starving under heavy Resources/Kustomize load.
+	fastBurstLimit = 4
+	// configurationHashOptionKey matches controllers.configurationHash.
+	configurationHashOptionKey = "configurationHash"
 )
 
 // CompletionCallback is invoked after a worker finishes a request and stores its result
@@ -63,7 +74,7 @@ type requestParams struct {
 }
 
 // FastDeployer implements deployer.DeployerInterface with O(1) queues,
-// immediate condition-variable worker wakeup, priority fast-lane scheduling,
+// immediate condition-variable worker wakeup, weighted priority scheduling,
 // and completion callbacks.
 type FastDeployer struct {
 	log    logr.Logger
@@ -73,16 +84,16 @@ type FastDeployer struct {
 	cond *sync.Cond
 
 	// O(1) state tracking
-	dirty      map[string]struct{}
-	inProgress map[string]struct{}
-	queued     map[string]*requestParams
+	dirty      map[string]*requestParams // latest re-queued params while inProgress
+	inProgress map[string]*requestParams // currently executing request per key
+	queued     map[string]*requestParams // currently queued request per key
 	results    map[string]error
 	features   map[string]struct{}
 
-	// Two FIFO queues: fastQueue for Resources/Kustomize, slowQueue for Helm.
-	// Popped slots are zeroed to avoid retaining closures/options in backing arrays.
+	// Two FIFO queues with head-compaction to avoid retaining backing arrays.
 	fastQueue []*requestParams
 	slowQueue []*requestParams
+	fastBurst int
 
 	onCompleteMu sync.RWMutex
 	onComplete   CompletionCallback
@@ -98,8 +109,8 @@ func New(ctx context.Context, logger logr.Logger, c client.Client, numWorkers in
 	d := &FastDeployer{
 		log:        logger,
 		client:     c,
-		dirty:      make(map[string]struct{}),
-		inProgress: make(map[string]struct{}),
+		dirty:      make(map[string]*requestParams),
+		inProgress: make(map[string]*requestParams),
 		queued:     make(map[string]*requestParams),
 		results:    make(map[string]error),
 		features:   make(map[string]struct{}),
@@ -116,14 +127,13 @@ func New(ctx context.Context, logger logr.Logger, c client.Client, numWorkers in
 	}()
 
 	for i := 0; i < numWorkers; i++ {
-		go d.workerLoop(ctx, i, logger.WithValues("worker", i))
+		go d.workerLoop(ctx, i, logger)
 	}
-
 	return d
 }
 
-// SetOnComplete registers a callback fired whenever a request completes and
-// its result becomes ready for GetResult().
+// SetOnComplete registers a callback fired immediately after any request completes
+// and stores its result.
 func (d *FastDeployer) SetOnComplete(cb CompletionCallback) {
 	d.onCompleteMu.Lock()
 	d.onComplete = cb
@@ -153,6 +163,18 @@ func isSlowFeature(featureID string) bool {
 	return featureID == string(libsveltosv1beta1.FeatureHelm)
 }
 
+func sameConfigHash(a, b deployer.Options) bool {
+	if a.HandlerOptions == nil || b.HandlerOptions == nil {
+		return false
+	}
+	ha, oka := a.HandlerOptions[configurationHashOptionKey].([]byte)
+	hb, okb := b.HandlerOptions[configurationHashOptionKey].([]byte)
+	if !oka || !okb || len(ha) == 0 || len(hb) == 0 {
+		return false
+	}
+	return bytes.Equal(ha, hb)
+}
+
 func (d *FastDeployer) enqueueLocked(req *requestParams) {
 	d.queued[req.key] = req
 	if isSlowFeature(req.featureID) {
@@ -163,30 +185,50 @@ func (d *FastDeployer) enqueueLocked(req *requestParams) {
 	d.cond.Signal()
 }
 
-func (d *FastDeployer) popLocked() *requestParams {
-	// Always prefer fastQueue so Helm jobs don't head-of-line block Resources/Kustomize.
-	for len(d.fastQueue) > 0 {
-		req := d.fastQueue[0]
-		d.fastQueue[0] = nil
-		d.fastQueue = d.fastQueue[1:]
-		if len(d.fastQueue) == 0 {
-			d.fastQueue = d.fastQueue[:0]
+func popQueueSlice(q *[]*requestParams, queued map[string]*requestParams) *requestParams {
+	s := *q
+	for len(s) > 0 {
+		req := s[0]
+		s[0] = nil
+		s = s[1:]
+		if len(s) == 0 {
+			s = s[:0]
+		} else if cap(s) > 64 && len(s)*4 < cap(s) {
+			// Compact backing array so steady-state queues never leak memory.
+			compacted := make([]*requestParams, len(s))
+			copy(compacted, s)
+			s = compacted
 		}
-		// Skip entries that were removed via CleanupEntries
-		if cur, ok := d.queued[req.key]; ok && cur == req {
-			delete(d.queued, req.key)
+		if cur, ok := queued[req.key]; ok && cur == req {
+			delete(queued, req.key)
+			*q = s
 			return req
 		}
 	}
-	for len(d.slowQueue) > 0 {
-		req := d.slowQueue[0]
-		d.slowQueue[0] = nil
-		d.slowQueue = d.slowQueue[1:]
-		if len(d.slowQueue) == 0 {
-			d.slowQueue = d.slowQueue[:0]
+	*q = s
+	return nil
+}
+
+func (d *FastDeployer) popLocked() *requestParams {
+	// Weighted fairness: serve slowQueue at least once every fastBurstLimit fast pops
+	// when slowQueue has work, while keeping Resources/Kustomize low-latency.
+	if len(d.slowQueue) > 0 && (len(d.fastQueue) == 0 || d.fastBurst >= fastBurstLimit) {
+		if req := popQueueSlice(&d.slowQueue, d.queued); req != nil {
+			d.fastBurst = 0
+			return req
 		}
-		if cur, ok := d.queued[req.key]; ok && cur == req {
-			delete(d.queued, req.key)
+	}
+	if len(d.fastQueue) > 0 {
+		if req := popQueueSlice(&d.fastQueue, d.queued); req != nil {
+			if len(d.slowQueue) > 0 {
+				d.fastBurst++
+			}
+			return req
+		}
+	}
+	if len(d.slowQueue) > 0 {
+		if req := popQueueSlice(&d.slowQueue, d.queued); req != nil {
+			d.fastBurst = 0
 			return req
 		}
 	}
@@ -219,21 +261,6 @@ func (d *FastDeployer) Deploy(
 		return nil
 	}
 
-	// If already dirty (meaning it's currently inProgress and will be re-queued),
-	// preserve the latest params in dirty via a pending update or drop duplicate.
-	if _, ok := d.dirty[key]; ok {
-		return nil
-	}
-
-	// Clear any previous result.
-	delete(d.results, key)
-	d.dirty[key] = struct{}{}
-
-	// If currently in progress, leave in dirty so worker re-queues upon finish.
-	if _, ok := d.inProgress[key]; ok {
-		return nil
-	}
-
 	req := &requestParams{
 		key:              key,
 		clusterNamespace: clusterNamespace,
@@ -246,6 +273,24 @@ func (d *FastDeployer) Deploy(
 		metric:           m,
 		handlerOptions:   o,
 	}
+
+	// If currently in progress:
+	// - If the submitted configurationHash matches the in-progress request (and no dirty
+	//   update is already pending), deduplicate instead of forcing a redundant second run.
+	// - Otherwise store the latest requestParams in dirty so storeResult re-queues it
+	//   with the updated handler/options once the current execution finishes.
+	if running, ok := d.inProgress[key]; ok {
+		if _, hasDirty := d.dirty[key]; !hasDirty && sameConfigHash(running.handlerOptions, o) {
+			return nil
+		}
+		delete(d.results, key)
+		d.dirty[key] = req
+		return nil
+	}
+
+	// Clear any previous result and enqueue immediately.
+	delete(d.results, key)
+	delete(d.dirty, key)
 	d.enqueueLocked(req)
 	return nil
 }
@@ -321,7 +366,7 @@ func (d *FastDeployer) workerLoop(ctx context.Context, id int, logger logr.Logge
 			}
 			req = d.popLocked()
 			if req != nil {
-				d.inProgress[req.key] = struct{}{}
+				d.inProgress[req.key] = req
 				delete(d.dirty, req.key)
 				break
 			}
@@ -354,10 +399,10 @@ func (d *FastDeployer) storeResult(req *requestParams, err error) bool {
 
 	delete(d.inProgress, req.key)
 
-	if _, isDirty := d.dirty[req.key]; isDirty {
+	if dirtyReq, isDirty := d.dirty[req.key]; isDirty {
 		delete(d.dirty, req.key)
 		delete(d.results, req.key)
-		d.enqueueLocked(req)
+		d.enqueueLocked(dirtyReq)
 		return false
 	}
 

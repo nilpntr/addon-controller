@@ -104,11 +104,13 @@ func (r *ClusterProfileReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	clusterProfile := &configv1beta1.ClusterProfile{}
 	if err := r.Get(ctx, req.NamespacedName, clusterProfile); err != nil {
 		if apierrors.IsNotFound(err) {
+			setProfileHasMaxUpdate(configv1beta1.ClusterProfileKind, "", req.Name, false)
 			return reconcile.Result{}, nil
 		}
 		logger.Error(err, "Failed to fetch ClusterProfile")
 		return reconcile.Result{}, fmt.Errorf("failed to fetch ClusterProfile %s: %w", req.NamespacedName, err)
 	}
+	setProfileHasMaxUpdate(configv1beta1.ClusterProfileKind, "", clusterProfile.Name, clusterProfile.Spec.MaxUpdate != nil)
 
 	profileScope, err := scope.NewProfileScope(scope.ProfileScopeParams{
 		Client:         r.Client,

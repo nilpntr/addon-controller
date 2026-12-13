@@ -46,12 +46,14 @@ var (
 	getManagerLock     = &sync.Mutex{}
 	managerInstance    *manager
 	watcherEnqueueMu   sync.RWMutex
-	watcherEnqueueFunc func(namespace, name string)
+	watcherEnqueueFunc func(namespace, name string) bool
 )
 
 // SetWatcherEnqueueFunc registers an in-memory ClusterSummary enqueue callback used by
 // dynamic watchers to wake ClusterSummaryReconciler immediately without etcd annotation writes.
-func SetWatcherEnqueueFunc(fn func(namespace, name string)) {
+// If the callback returns false (e.g. channel full), notifyConsumer falls back to durable
+// annotation updates so notifications are never lost.
+func SetWatcherEnqueueFunc(fn func(namespace, name string) bool) {
 	watcherEnqueueMu.Lock()
 	watcherEnqueueFunc = fn
 	watcherEnqueueMu.Unlock()
@@ -303,7 +305,9 @@ func (m *manager) stopStaleWatchForTemplateResourceRef(ctx context.Context,
 	currentResources := make(map[corev1.ObjectReference]bool)
 	if !removeAll {
 		for i := range clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs {
-			resource := &clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs[i].Resource
+			// Copy by value so instantiating template Namespace/Name never mutates
+			// clusterSummary.Spec in place (which would trigger Spec patch ping-pong).
+			resource := clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs[i].Resource
 			var err error
 			resource.Namespace, err = getTemplateResourceNamespace(ctx, clusterSummary,
 				&clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs[i])
@@ -313,7 +317,7 @@ func (m *manager) stopStaleWatchForTemplateResourceRef(ctx context.Context,
 			resource.Name, _ = getTemplateResourceName(ctx, clusterSummary,
 				&clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs[i])
 
-			currentResources[*resource] = true
+			currentResources[resource] = true
 
 			gvk := schema.GroupVersionKind{
 				Kind:    resource.Kind,
@@ -383,8 +387,10 @@ func (m *manager) startWatcher(ctx context.Context, gvk *schema.GroupVersionKind
 		return err
 	}
 
-	// cancel is stored in m.watchers and called when the watcher is stopped.
-	watcherCtx, cancel := context.WithCancel(ctx)
+	// Derive the process-wide reflector context from context.Background() rather than
+	// the caller's ephemeral reconcile context so a single reconcile cancellation cannot
+	// kill the shared GVK watcher for all consumers. Stopped explicitly via m.watchers[*gvk].
+	watcherCtx, cancel := context.WithCancel(context.Background())
 	m.watchers[*gvk] = cancel
 
 	// Nothing here ever reads a resource back out of this watcher: react() below only needs
@@ -423,7 +429,11 @@ func (m *manager) getListerWatcher(gvk *schema.GroupVersionKind) (cache.ListerWa
 		Resource: mapping.Resource.Resource,
 	}
 
-	resourceClient := entry.Dynamic.Resource(resourceId)
+	dyn := entry.WatchDynamic
+	if dyn == nil {
+		dyn = entry.Dynamic
+	}
+	resourceClient := dyn.Resource(resourceId)
 
 	return &cache.ListWatch{
 		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
@@ -519,14 +529,16 @@ func (s *discardingStore) Delete(obj interface{}) error {
 	return nil
 }
 
-// Replace is invoked by the Reflector after each (re)list, once per listed object. Those are
-// treated the same way an informer's initial sync would: as Add events.
+// Replace is invoked by the Reflector on initial list / relist. Seed known generations
+// without triggering a storm of spurious Add notifications for pre-existing objects.
 func (s *discardingStore) Replace(list []interface{}, _ string) error {
+	s.mu.Lock()
 	for i := range list {
-		if err := s.Add(list[i]); err != nil {
-			return err
+		if ref, o, ok := refForObject(list[i]); ok {
+			s.generations[ref] = o.GetGeneration()
 		}
 	}
+	s.mu.Unlock()
 	return nil
 }
 
@@ -608,8 +620,7 @@ func (m *manager) notifyConsumer(consumer *corev1.ObjectReference) {
 	watcherEnqueueMu.RLock()
 	enqueue := watcherEnqueueFunc
 	watcherEnqueueMu.RUnlock()
-	if enqueue != nil {
-		enqueue(consumer.Namespace, consumer.Name)
+	if enqueue != nil && enqueue(consumer.Namespace, consumer.Name) {
 		return
 	}
 

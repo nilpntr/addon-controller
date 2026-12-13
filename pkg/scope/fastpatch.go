@@ -48,11 +48,18 @@ func (p *fastPatcher) Patch(ctx context.Context, obj client.Object) error {
 		return nil
 	}
 
-	// Preserve desired status if we are going to patch the main object first,
-	// since client.Patch overwrites obj with the server response.
-	var desiredStatus any
-	if mainChanged && statusChanged {
-		desiredStatus = cloneStatus(obj)
+	// Snapshot pre-patch status baseline before mainChanged overwrites p.before,
+	// so Status().Patch emits only the fields mutated by this reconciler and never
+	// reverts concurrent worker updates (e.g. DeployedGVKs, HelmReleaseSummaries).
+	var (
+		desiredStatus any
+		statusBefore  client.Object
+	)
+	if statusChanged {
+		statusBefore = p.before
+		if mainChanged {
+			desiredStatus = cloneStatus(obj)
+		}
 	}
 
 	if mainChanged {
@@ -71,7 +78,10 @@ func (p *fastPatcher) Patch(ctx context.Context, obj client.Object) error {
 		if !obj.GetDeletionTimestamp().IsZero() && len(obj.GetFinalizers()) == 0 {
 			return nil
 		}
-		patchObj := client.MergeFromWithOptions(p.before, client.MergeFromWithOptimisticLock{})
+		// Match upstream CAPI patch.Helper: plain MergeFrom (no optimistic lock) on
+		// status so disjoint status fields updated concurrently by workers (e.g.
+		// DeployedGVKs, HelmReleaseSummaries) do not trigger 409 conflict storms.
+		patchObj := client.MergeFrom(statusBefore)
 		if err := p.client.Status().Patch(ctx, obj, patchObj); err != nil {
 			if apierrors.IsNotFound(err) && !obj.GetDeletionTimestamp().IsZero() {
 				return nil

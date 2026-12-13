@@ -14,9 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package k8scache provides a thread-safe, lock-free-on-hit cache of Kubernetes
-// dynamic clients, clientsets, HTTP transports, cached discovery clients, and
-// DeferredDiscoveryRESTMappers keyed by rest.Config identity.
+// Package k8scache provides a thread-safe LRU cache of Kubernetes dynamic clients,
+// clientsets, HTTP transports, cached discovery clients, and DeferredDiscoveryRESTMappers
+// keyed by the full security-relevant rest.Config identity.
 //
 // It eliminates per-resource TCP/TLS handshakes and full /api+/apis discovery
 // sweeps across deployUnstructured, processDeployedGVKs, fetchTemplateResourceRefs,
@@ -24,9 +24,12 @@ limitations under the License.
 package k8scache
 
 import (
+	"container/list"
 	"crypto/sha256"
+	"encoding/binary"
+	"math"
 	"net/http"
-	"strings"
+	"sort"
 	"sync"
 	"time"
 
@@ -56,6 +59,8 @@ type Entry struct {
 	Config          *rest.Config
 	HTTPClient      *http.Client
 	Dynamic         dynamic.Interface
+	WatchDynamic    dynamic.Interface
+	WatchHTTPClient *http.Client
 	Clientset       kubernetes.Interface
 	CachedDiscovery discovery.CachedDiscoveryInterface
 	Mapper          *restmapper.DeferredDiscoveryRESTMapper
@@ -65,6 +70,19 @@ type Entry struct {
 
 	ctrlMu      sync.RWMutex
 	ctrlClients map[*runtime.Scheme]client.Client
+}
+
+// closeIdle closes idle network connections when an entry is evicted or invalidated.
+func (e *Entry) closeIdle() {
+	if e == nil {
+		return
+	}
+	if e.HTTPClient != nil {
+		e.HTTPClient.CloseIdleConnections()
+	}
+	if e.WatchHTTPClient != nil {
+		e.WatchHTTPClient.CloseIdleConnections()
+	}
 }
 
 // ResetDiscovery invalidates discovery & mapper at most once per minResetInterval
@@ -119,6 +137,21 @@ func (e *Entry) GetControllerClient(scheme *runtime.Scheme) (client.Client, erro
 // DynamicResourceInterface resolves gvk using the cached RESTMapper (refreshing
 // discovery once on NoMatchError) and returns the Dynamic ResourceInterface.
 func (e *Entry) DynamicResourceInterface(gvk schema.GroupVersionKind, namespace string) (dynamic.ResourceInterface, *meta.RESTMapping, error) {
+	return e.dynamicResourceInterface(e.Dynamic, gvk, namespace)
+}
+
+// WatchDynamicResourceInterface returns a Dynamic ResourceInterface backed by an
+// HTTP client with Timeout=0 so long-lived Kubernetes watch streams are never killed
+// by defaultHTTPTimeout.
+func (e *Entry) WatchDynamicResourceInterface(gvk schema.GroupVersionKind, namespace string) (dynamic.ResourceInterface, *meta.RESTMapping, error) {
+	dyn := e.WatchDynamic
+	if dyn == nil {
+		dyn = e.Dynamic
+	}
+	return e.dynamicResourceInterface(dyn, gvk, namespace)
+}
+
+func (e *Entry) dynamicResourceInterface(dyn dynamic.Interface, gvk schema.GroupVersionKind, namespace string) (dynamic.ResourceInterface, *meta.RESTMapping, error) {
 	mapping, err := e.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 	if err != nil && meta.IsNoMatchError(err) {
 		e.ResetDiscovery()
@@ -130,16 +163,22 @@ func (e *Entry) DynamicResourceInterface(gvk schema.GroupVersionKind, namespace 
 
 	var dr dynamic.ResourceInterface
 	if mapping.Scope.Name() == meta.RESTScopeNameNamespace {
-		dr = e.Dynamic.Resource(mapping.Resource).Namespace(namespace)
+		dr = dyn.Resource(mapping.Resource).Namespace(namespace)
 	} else {
-		dr = e.Dynamic.Resource(mapping.Resource)
+		dr = dyn.Resource(mapping.Resource)
 	}
 	return dr, mapping, nil
 }
 
+type cacheNode struct {
+	key   [32]byte
+	entry *Entry
+}
+
 type Cache struct {
-	mu      sync.RWMutex
-	entries map[[32]byte]*Entry
+	mu      sync.Mutex
+	entries map[[32]byte]*list.Element
+	lru     *list.List
 	sf      singleflight.Group
 }
 
@@ -148,7 +187,8 @@ var defaultCache = NewCache()
 // NewCache creates an empty Cache.
 func NewCache() *Cache {
 	return &Cache{
-		entries: make(map[[32]byte]*Entry),
+		entries: make(map[[32]byte]*list.Element),
+		lru:     list.New(),
 	}
 }
 
@@ -157,36 +197,132 @@ func Default() *Cache {
 	return defaultCache
 }
 
-// ConfigKey computes a collision-resistant identity digest for a rest.Config.
+// isCacheable returns false when cfg uses caller-supplied custom callbacks/transports
+// whose identity cannot be safely hashed across callers.
+func isCacheable(cfg *rest.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	return cfg.Transport == nil && cfg.Dial == nil && cfg.Proxy == nil
+}
+
+// ConfigKey computes a length-prefixed, collision-resistant identity digest for all
+// security-relevant and connection-relevant fields of a rest.Config.
 func ConfigKey(cfg *rest.Config) [32]byte {
 	h := sha256.New()
-	writeStr := func(s string) {
-		h.Write([]byte(s))
-		h.Write([]byte{0})
+	var lenBuf [8]byte
+	writeBytes := func(b []byte) {
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(b)))
+		h.Write(lenBuf[:])
+		h.Write(b)
 	}
+	writeStr := func(s string) {
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
+		h.Write(lenBuf[:])
+		h.Write([]byte(s))
+	}
+	writeUint64 := func(v uint64) {
+		binary.LittleEndian.PutUint64(lenBuf[:], v)
+		h.Write(lenBuf[:])
+	}
+	writeBool := func(b bool) {
+		if b {
+			h.Write([]byte{1})
+		} else {
+			h.Write([]byte{0})
+		}
+	}
+
 	writeStr(cfg.Host)
 	writeStr(cfg.APIPath)
 	writeStr(cfg.Username)
 	writeStr(cfg.Password)
 	writeStr(cfg.BearerToken)
 	writeStr(cfg.BearerTokenFile)
+
+	// Impersonation identity (including Extra map with sorted keys)
 	writeStr(cfg.Impersonate.UserName)
 	writeStr(cfg.Impersonate.UID)
-	writeStr(strings.Join(cfg.Impersonate.Groups, ","))
+	writeUint64(uint64(len(cfg.Impersonate.Groups)))
+	for _, g := range cfg.Impersonate.Groups {
+		writeStr(g)
+	}
+	if len(cfg.Impersonate.Extra) > 0 {
+		keys := make([]string, 0, len(cfg.Impersonate.Extra))
+		for k := range cfg.Impersonate.Extra {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		writeUint64(uint64(len(keys)))
+		for _, k := range keys {
+			writeStr(k)
+			vals := cfg.Impersonate.Extra[k]
+			writeUint64(uint64(len(vals)))
+			for _, v := range vals {
+				writeStr(v)
+			}
+		}
+	} else {
+		writeUint64(0)
+	}
+
+	// TLS config
 	writeStr(cfg.TLSClientConfig.ServerName)
 	writeStr(cfg.TLSClientConfig.CAFile)
 	writeStr(cfg.TLSClientConfig.CertFile)
 	writeStr(cfg.TLSClientConfig.KeyFile)
-	if cfg.TLSClientConfig.Insecure {
-		h.Write([]byte{1})
-	} else {
-		h.Write([]byte{0})
+	writeBool(cfg.TLSClientConfig.Insecure)
+	writeBytes(cfg.TLSClientConfig.CAData)
+	writeBytes(cfg.TLSClientConfig.CertData)
+	writeBytes(cfg.TLSClientConfig.KeyData)
+	writeUint64(uint64(len(cfg.TLSClientConfig.NextProtos)))
+	for _, p := range cfg.TLSClientConfig.NextProtos {
+		writeStr(p)
 	}
-	h.Write(cfg.TLSClientConfig.CAData)
-	h.Write([]byte{0})
-	h.Write(cfg.TLSClientConfig.CertData)
-	h.Write([]byte{0})
-	h.Write(cfg.TLSClientConfig.KeyData)
+
+	// ExecProvider (e.g. EKS/GKE/AKS credential plugins)
+	if cfg.ExecProvider != nil {
+		writeBool(true)
+		writeStr(cfg.ExecProvider.Command)
+		writeStr(cfg.ExecProvider.APIVersion)
+		writeStr(cfg.ExecProvider.InstallHint)
+		writeBool(cfg.ExecProvider.ProvideClusterInfo)
+		writeUint64(uint64(len(cfg.ExecProvider.Args)))
+		for _, a := range cfg.ExecProvider.Args {
+			writeStr(a)
+		}
+		writeUint64(uint64(len(cfg.ExecProvider.Env)))
+		for _, env := range cfg.ExecProvider.Env {
+			writeStr(env.Name)
+			writeStr(env.Value)
+		}
+	} else {
+		writeBool(false)
+	}
+
+	// AuthProvider (e.g. OIDC)
+	if cfg.AuthProvider != nil {
+		writeBool(true)
+		writeStr(cfg.AuthProvider.Name)
+		keys := make([]string, 0, len(cfg.AuthProvider.Config))
+		for k := range cfg.AuthProvider.Config {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		writeUint64(uint64(len(keys)))
+		for _, k := range keys {
+			writeStr(k)
+			writeStr(cfg.AuthProvider.Config[k])
+		}
+	} else {
+		writeBool(false)
+	}
+
+	// Rate limits & timeout
+	writeUint64(uint64(math.Float32bits(cfg.QPS)))
+	writeUint64(uint64(cfg.Burst))
+	writeUint64(uint64(cfg.Timeout))
+
 	var sum [32]byte
 	copy(sum[:], h.Sum(nil))
 	return sum
@@ -194,38 +330,62 @@ func ConfigKey(cfg *rest.Config) [32]byte {
 
 // Get returns a cached Entry for cfg, creating it once via singleflight on cache miss.
 func (c *Cache) Get(cfg *rest.Config) (*Entry, error) {
+	if !isCacheable(cfg) {
+		return buildEntry(cfg)
+	}
+
 	key := ConfigKey(cfg)
 
-	c.mu.RLock()
-	if entry, ok := c.entries[key]; ok {
-		c.mu.RUnlock()
+	c.mu.Lock()
+	if elem, ok := c.entries[key]; ok {
+		c.lru.MoveToFront(elem)
+		entry := elem.Value.(*cacheNode).entry
+		c.mu.Unlock()
 		return entry, nil
 	}
-	c.mu.RUnlock()
+	c.mu.Unlock()
 
 	v, err, _ := c.sf.Do(string(key[:]), func() (any, error) {
-		c.mu.RLock()
-		if entry, ok := c.entries[key]; ok {
-			c.mu.RUnlock()
+		c.mu.Lock()
+		if elem, ok := c.entries[key]; ok {
+			c.lru.MoveToFront(elem)
+			entry := elem.Value.(*cacheNode).entry
+			c.mu.Unlock()
 			return entry, nil
 		}
-		c.mu.RUnlock()
+		c.mu.Unlock()
 
 		entry, buildErr := buildEntry(cfg)
 		if buildErr != nil {
 			return nil, buildErr
 		}
 
+		var evicted []*Entry
 		c.mu.Lock()
-		if len(c.entries) >= maxCacheEntries {
-			// Evict oldest arbitrary entry to keep memory bounded.
-			for k := range c.entries {
-				delete(c.entries, k)
+		if elem, ok := c.entries[key]; ok {
+			c.lru.MoveToFront(elem)
+			existing := elem.Value.(*cacheNode).entry
+			c.mu.Unlock()
+			entry.closeIdle()
+			return existing, nil
+		}
+		for c.lru.Len() >= maxCacheEntries {
+			oldest := c.lru.Back()
+			if oldest == nil {
 				break
 			}
+			c.lru.Remove(oldest)
+			node := oldest.Value.(*cacheNode)
+			delete(c.entries, node.key)
+			evicted = append(evicted, node.entry)
 		}
-		c.entries[key] = entry
+		elem := c.lru.PushFront(&cacheNode{key: key, entry: entry})
+		c.entries[key] = elem
 		c.mu.Unlock()
+
+		for _, old := range evicted {
+			old.closeIdle()
+		}
 		return entry, nil
 	})
 	if err != nil {
@@ -234,22 +394,39 @@ func (c *Cache) Get(cfg *rest.Config) (*Entry, error) {
 	return v.(*Entry), nil
 }
 
-// Invalidate removes the cached entry for cfg (e.g. after auth error or cluster deletion).
+// Invalidate removes the cached entry for cfg (e.g. after auth error or cluster deletion)
+// and closes its idle HTTP connections.
 func (c *Cache) Invalidate(cfg *rest.Config) {
 	if cfg == nil {
 		return
 	}
 	key := ConfigKey(cfg)
+	var removed *Entry
 	c.mu.Lock()
-	delete(c.entries, key)
+	if elem, ok := c.entries[key]; ok {
+		c.lru.Remove(elem)
+		removed = elem.Value.(*cacheNode).entry
+		delete(c.entries, key)
+	}
 	c.mu.Unlock()
+	if removed != nil {
+		removed.closeIdle()
+	}
 }
 
 // Clear removes all cached entries (useful in tests).
 func (c *Cache) Clear() {
 	c.mu.Lock()
-	c.entries = make(map[[32]byte]*Entry)
+	oldEntries := make([]*Entry, 0, len(c.entries))
+	for _, elem := range c.entries {
+		oldEntries = append(oldEntries, elem.Value.(*cacheNode).entry)
+	}
+	c.entries = make(map[[32]byte]*list.Element)
+	c.lru.Init()
 	c.mu.Unlock()
+	for _, e := range oldEntries {
+		e.closeIdle()
+	}
 }
 
 func buildEntry(src *rest.Config) (*Entry, error) {
@@ -272,6 +449,19 @@ func buildEntry(src *rest.Config) (*Entry, error) {
 		return nil, err
 	}
 
+	// Build a separate watch HTTP client with Timeout=0 sharing the same transport so
+	// long-lived watch streams are never terminated by defaultHTTPTimeout.
+	watchHTTPClient := &http.Client{
+		Transport: httpClient.Transport,
+		Timeout:   0,
+	}
+	watchCfg := rest.CopyConfig(cfg)
+	watchCfg.Timeout = 0
+	watchDynClient, err := dynamic.NewForConfigAndClient(watchCfg, watchHTTPClient)
+	if err != nil {
+		watchDynClient = dynClient
+	}
+
 	clientset, err := kubernetes.NewForConfigAndClient(cfg, httpClient)
 	if err != nil {
 		return nil, err
@@ -289,6 +479,8 @@ func buildEntry(src *rest.Config) (*Entry, error) {
 		Config:          cfg,
 		HTTPClient:      httpClient,
 		Dynamic:         dynClient,
+		WatchDynamic:    watchDynClient,
+		WatchHTTPClient: watchHTTPClient,
 		Clientset:       clientset,
 		CachedDiscovery: cachedDC,
 		Mapper:          mapper,
@@ -296,10 +488,9 @@ func buildEntry(src *rest.Config) (*Entry, error) {
 	}, nil
 }
 
-// GetDynamicResourceInterface is a fast, cached drop-in replacement for
-// libsveltos/lib/k8s_utils.GetDynamicResourceInterface.
+// GetDynamicResourceInterface is a convenience wrapper over Default().Get(cfg).DynamicResourceInterface.
 func GetDynamicResourceInterface(cfg *rest.Config, gvk schema.GroupVersionKind, namespace string) (dynamic.ResourceInterface, error) {
-	entry, err := defaultCache.Get(cfg)
+	entry, err := Default().Get(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -307,27 +498,38 @@ func GetDynamicResourceInterface(cfg *rest.Config, gvk schema.GroupVersionKind, 
 	return dr, err
 }
 
-// GetDynamicClient returns a cached dynamic.Interface for cfg.
+// GetWatchDynamicResourceInterface returns a Dynamic ResourceInterface with Timeout=0
+// suitable for long-lived Kubernetes Reflector / Watch streams.
+func GetWatchDynamicResourceInterface(cfg *rest.Config, gvk schema.GroupVersionKind, namespace string) (dynamic.ResourceInterface, error) {
+	entry, err := Default().Get(cfg)
+	if err != nil {
+		return nil, err
+	}
+	dr, _, err := entry.WatchDynamicResourceInterface(gvk, namespace)
+	return dr, err
+}
+
+// GetDynamicClient returns the cached dynamic.Interface for cfg.
 func GetDynamicClient(cfg *rest.Config) (dynamic.Interface, error) {
-	entry, err := defaultCache.Get(cfg)
+	entry, err := Default().Get(cfg)
 	if err != nil {
 		return nil, err
 	}
 	return entry.Dynamic, nil
 }
 
-// GetClientset returns a cached kubernetes.Interface for cfg.
+// GetClientset returns the cached kubernetes.Interface for cfg.
 func GetClientset(cfg *rest.Config) (kubernetes.Interface, error) {
-	entry, err := defaultCache.Get(cfg)
+	entry, err := Default().Get(cfg)
 	if err != nil {
 		return nil, err
 	}
 	return entry.Clientset, nil
 }
 
-// GetDiscoveryAndMapper returns the cached discovery client and RESTMapper for cfg.
+// GetDiscoveryAndMapper returns the cached discovery client and DeferredDiscoveryRESTMapper for cfg.
 func GetDiscoveryAndMapper(cfg *rest.Config) (discovery.CachedDiscoveryInterface, *restmapper.DeferredDiscoveryRESTMapper, error) {
-	entry, err := defaultCache.Get(cfg)
+	entry, err := Default().Get(cfg)
 	if err != nil {
 		return nil, nil, err
 	}

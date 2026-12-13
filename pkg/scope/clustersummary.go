@@ -185,6 +185,10 @@ func (s *ClusterSummaryScope) SetFeatureStatus(featureID libsveltosv1beta1.Featu
 		Hash:                hash,
 		ConsecutiveFailures: consecutiveFailures,
 	}
+	if !s.IsContinuousWithDriftDetection() {
+		notDeployed := false
+		featureSummary.ResourceSummaryDeployed = &notDeployed
+	}
 	s.syncReferenceHashes(&featureSummary, nil)
 
 	s.ClusterSummary.Status.FeatureSummaries = append(s.ClusterSummary.Status.FeatureSummaries, featureSummary)

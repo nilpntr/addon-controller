@@ -196,11 +196,21 @@ var (
 
 // fetchCachedTemplateResource serves management-cluster ConfigMap, Secret, and SveltosCluster
 // templateResourceRefs directly from the controller-runtime informer cache when no tenant
-// impersonation is configured, avoiding direct apiserver GET RPCs on every reconciliation.
+// impersonation is configured and restConfig targets the management cluster, avoiding direct
+// apiserver GET RPCs on every reconciliation. For Secret NotFound, falls back once to the
+// dynamic client because the Secret informer excludes helm.sh/release.v1 Secrets.
 func fetchCachedTemplateResource(ctx context.Context, restConfig *rest.Config,
 	gvk schema.GroupVersionKind, namespace, name string) (*unstructured.Unstructured, error) {
 
-	if restConfig != nil && restConfig.Impersonate.UserName == "" {
+	mgmtCfg := getManagementClusterConfig()
+	noImpersonation := restConfig != nil &&
+		restConfig.Impersonate.UserName == "" &&
+		restConfig.Impersonate.UID == "" &&
+		len(restConfig.Impersonate.Groups) == 0 &&
+		len(restConfig.Impersonate.Extra) == 0 &&
+		(mgmtCfg == nil || restConfig.Host == mgmtCfg.Host)
+
+	if noImpersonation {
 		if mgmtClient := getManagementClusterClient(); mgmtClient != nil {
 			var typed client.Object
 			switch gvk {
@@ -213,12 +223,17 @@ func fetchCachedTemplateResource(ctx context.Context, restConfig *rest.Config,
 			}
 			if typed != nil {
 				if err := mgmtClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, typed); err != nil {
-					return nil, err
-				}
-				typed.GetObjectKind().SetGroupVersionKind(gvk)
-				raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(typed)
-				if err == nil {
-					return &unstructured.Unstructured{Object: raw}, nil
+					// Helm release secrets (type=helm.sh/release.v1) are excluded from the
+					// informer cache; fall back to the dynamic client on Secret NotFound.
+					if !(gvk == secretGVK && apierrors.IsNotFound(err)) {
+						return nil, err
+					}
+				} else {
+					typed.GetObjectKind().SetGroupVersionKind(gvk)
+					raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(typed)
+					if err == nil {
+						return &unstructured.Unstructured{Object: raw}, nil
+					}
 				}
 			}
 		}

@@ -82,10 +82,11 @@ func instantiateWithLuaScript(ctx context.Context, config *rest.Config, c client
 		CallStackSize: getLuaCallStackSize(),
 		RegistrySize:  getLuaRegistrySize(),
 	}
-	l := luapool.Acquire(luaOpts)
+	l, cancelLua := luapool.AcquireWithContext(ctx, luaOpts)
 	vmHealthy := false
 	defer func() {
 		luapool.Release(l, luaOpts, vmHealthy)
+		cancelLua()
 	}()
 
 	if err := luapool.LoadProto(l, proto); err != nil {

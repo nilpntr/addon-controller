@@ -544,13 +544,24 @@ func pushModeUndeployResources(ctx context.Context, c client.Client, clusterSumm
 	}
 
 	var resourceReports []libsveltosv1beta1.ResourceReport
+	deployedGVKs := getDeployedGroupVersionKinds(clusterSummary, featureID)
 
-	// Undeploy from managed cluster
-	resourceReports, err = undeployStaleResources(ctx, false, remoteRestConfig, remoteClient, featureID,
-		clusterSummary, getDeployedGroupVersionKinds(clusterSummary, featureID),
-		map[string]libsveltosv1beta1.Resource{}, logger)
+	// Fast O(N) direct undeploy using ClusterConfiguration when safe, avoiding O(N^2)
+	// cluster-wide LIST scans across shared clusters during fleet teardown.
+	var directHandled bool
+	resourceReports, directHandled, err = tryDirectUndeployFromClusterConfig(ctx, c,
+		remoteRestConfig, remoteClient, featureID, clusterSummary, deployedGVKs, logger)
 	if err != nil {
 		return err
+	}
+	if !directHandled {
+		// Undeploy from managed cluster (fallback cluster-wide scan)
+		resourceReports, err = undeployStaleResources(ctx, false, remoteRestConfig, remoteClient, featureID,
+			clusterSummary, deployedGVKs,
+			map[string]libsveltosv1beta1.Resource{}, logger)
+		if err != nil {
+			return err
+		}
 	}
 
 	err = validatePostDeleteChecks(ctx, clusterSummary, featureID, logger)

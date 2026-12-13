@@ -1984,6 +1984,18 @@ func deployHelmChart(ctx context.Context, dCtx *deploymentContext,
 
 var repoDownloadSF singleflight.Group
 
+// repoEntryMatches verifies that an existing Helm repository entry matches the exact
+// requested URL, credentials, and TLS settings before reusing it.
+func repoEntryMatches(existing *repo.Entry, repoURL string, opts *registryClientOptions) bool {
+	if existing == nil {
+		return false
+	}
+	return existing.URL == repoURL &&
+		existing.Username == opts.username &&
+		existing.Password == opts.password &&
+		existing.InsecureSkipTLSVerify == opts.skipTLSVerify
+}
+
 // repoAddOrUpdate adds/updates repo with given name and url
 func repoAddOrUpdate(settings *cli.EnvSettings, name, repoURL string, registryOptions *registryClientOptions,
 	logger logr.Logger) error {
@@ -1991,18 +2003,35 @@ func repoAddOrUpdate(settings *cli.EnvSettings, name, repoURL string, registryOp
 	logger = logger.WithValues("repoURL", repoURL, "repoName", name)
 
 	storageMu.Lock()
-	has := storage.Has(name)
+	existing := storage.Get(name)
+	matches := repoEntryMatches(existing, repoURL, registryOptions)
 	storageMu.Unlock()
 
-	if has {
-		logger.V(logs.LogDebug).Info("repository name already exists")
+	if matches {
+		logger.V(logs.LogDebug).Info("repository name already exists with matching configuration")
 		return nil
 	}
 
-	sfKey := name + "|" + repoURL
+	// Include full credential & TLS identity in singleflight key so callers with
+	// different credentials or TLS policies never coalesce onto each other's download.
+	keyHash := sha256.New()
+	for _, part := range []string{
+		name, repoURL, registryOptions.username, registryOptions.password,
+		registryOptions.caPath, registryOptions.credentialsPath, settings.RepositoryConfig,
+	} {
+		keyHash.Write([]byte(part))
+		keyHash.Write([]byte{0})
+	}
+	if registryOptions.skipTLSVerify {
+		keyHash.Write([]byte{1})
+	} else {
+		keyHash.Write([]byte{0})
+	}
+	sfKey := hex.EncodeToString(keyHash.Sum(nil))
+
 	_, err, _ := repoDownloadSF.Do(sfKey, func() (any, error) {
 		storageMu.Lock()
-		if storage.Has(name) {
+		if repoEntryMatches(storage.Get(name), repoURL, registryOptions) {
 			storageMu.Unlock()
 			return nil, nil
 		}
@@ -2039,7 +2068,7 @@ func repoAddOrUpdate(settings *cli.EnvSettings, name, repoURL string, registryOp
 
 		storageMu.Lock()
 		storage.Update(entry)
-		const permissions = 0o644
+		const permissions = 0o600
 		err = storage.WriteFile(settings.RepositoryConfig, permissions)
 		storageMu.Unlock()
 		return nil, err
@@ -3732,8 +3761,14 @@ func updateStatusForReferencedHelmReleases(ctx context.Context, c client.Client,
 	conflict := false
 
 	currentClusterSummary := &configv1beta1.ClusterSummary{}
+	attempt := 0
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		err = c.Get(ctx,
+		reader := client.Reader(c)
+		if attempt > 0 && managementClusterAPIReader != nil {
+			reader = managementClusterAPIReader
+		}
+		attempt++
+		err = reader.Get(ctx,
 			types.NamespacedName{Namespace: clusterSummary.Namespace, Name: clusterSummary.Name}, currentClusterSummary)
 		if err != nil {
 			return err
@@ -3756,6 +3791,10 @@ func updateStatusForReferencedHelmReleases(ctx context.Context, c client.Client,
 			clusterSummary, currentClusterSummary, innerDCtx, logger)
 		if err != nil {
 			return err
+		}
+
+		if reflect.DeepEqual(currentClusterSummary.Status.HelmReleaseSummaries, summaries) {
+			return nil
 		}
 
 		currentClusterSummary.Status.HelmReleaseSummaries = summaries
@@ -3799,8 +3838,14 @@ func updateStatusForNonReferencedHelmReleases(ctx context.Context, c client.Clie
 	}
 
 	currentClusterSummary := &configv1beta1.ClusterSummary{}
+	attempt := 0
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		err := c.Get(ctx,
+		reader := client.Reader(c)
+		if attempt > 0 && managementClusterAPIReader != nil {
+			reader = managementClusterAPIReader
+		}
+		attempt++
+		err := reader.Get(ctx,
 			types.NamespacedName{Namespace: dCtx.clusterSummary.Namespace, Name: dCtx.clusterSummary.Name}, currentClusterSummary)
 		if err != nil {
 			return err
@@ -3816,6 +3861,11 @@ func updateStatusForNonReferencedHelmReleases(ctx context.Context, c client.Clie
 				}
 				helmReleaseSummaries = append(helmReleaseSummaries, entry)
 			}
+		}
+
+		if len(currentClusterSummary.Status.HelmReleaseSummaries) == len(helmReleaseSummaries) &&
+			(len(helmReleaseSummaries) == 0 || reflect.DeepEqual(currentClusterSummary.Status.HelmReleaseSummaries, helmReleaseSummaries)) {
+			return nil
 		}
 
 		currentClusterSummary.Status.HelmReleaseSummaries = helmReleaseSummaries
