@@ -30,7 +30,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
+	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
 	"github.com/projectsveltos/libsveltos/lib/funcmap"
@@ -158,7 +160,9 @@ func instantiateGenericField(ctx context.Context, config *rest.Config, c client.
 // instantiateStructFields is a recursive helper function to instantiate all string fields in a struct.
 func instantiateStructFields(ctx context.Context, config *rest.Config, c client.Client, s interface{},
 	clusterSummary *configv1beta1.ClusterSummary, objects *currentClusterObjects,
-	mgmtResources map[string]*unstructured.Unstructured, logger logr.Logger) error {
+	mgmtResources map[string]*unstructured.Unstructured, logger logr.Logger) (retErr error) {
+	ctx, span := sveltosotel.StartSpan(ctx, "template.instantiate_struct")
+	defer func() { sveltosotel.EndSpan(span, retErr) }()
 
 	value := reflect.ValueOf(s)
 
@@ -190,7 +194,10 @@ func instantiateStructFields(ctx context.Context, config *rest.Config, c client.
 
 func instantiateTemplateValues(ctx context.Context, config *rest.Config, c client.Client, //nolint: funlen // adding few closures
 	clusterSummary *configv1beta1.ClusterSummary, requestorName, values string, objects *currentClusterObjects,
-	mgmtResources map[string]*unstructured.Unstructured, logger logr.Logger) (string, error) {
+	mgmtResources map[string]*unstructured.Unstructured, logger logr.Logger) (res string, retErr error) {
+	ctx, span := sveltosotel.StartSpan(ctx, "template.render",
+		attribute.Int("template.len", len(values)))
+	defer func() { sveltosotel.EndSpan(span, retErr) }()
 
 	if mgmtResources != nil {
 		objects.MgmtResources = make(map[string]map[string]interface{})

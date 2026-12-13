@@ -41,7 +41,9 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/pkg/errors"
 
+	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	"github.com/projectsveltos/addon-controller/controllers/dependencymanager"
 	"github.com/projectsveltos/addon-controller/pkg/scope"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
@@ -119,6 +121,11 @@ type ProfileReconciler struct {
 //+kubebuilder:rbac:groups=lib.projectsveltos.io,resources=sveltosclusters/status,verbs=get;watch;list
 
 func (r *ProfileReconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ ctrl.Result, reterr error) {
+	ctx, span := sveltosotel.StartSpan(ctx, "reconcile.profile",
+		attribute.String("sveltos.profile.namespace", req.Namespace),
+		attribute.String("sveltos.profile", req.Name))
+	defer func() { sveltosotel.EndSpan(span, reterr) }()
+
 	logger := ctrl.LoggerFrom(ctx)
 	logger.V(logs.LogDebug).Info("Reconciling")
 

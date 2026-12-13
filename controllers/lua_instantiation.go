@@ -24,6 +24,8 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"go.opentelemetry.io/otel/attribute"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	sveltoslua "github.com/projectsveltos/libsveltos/lib/lua"
@@ -36,7 +38,10 @@ type luaResult struct {
 
 func instantiateWithLuaScript(ctx context.Context, config *rest.Config, c client.Client,
 	clusterType libsveltosv1beta1.ClusterType, clusterNamespace, clusterName, script string,
-	mgmtResources map[string]*unstructured.Unstructured, logger logr.Logger) (string, error) {
+	mgmtResources map[string]*unstructured.Unstructured, logger logr.Logger) (res string, retErr error) {
+	ctx, span := sveltosotel.StartSpan(ctx, "lua.instantiate",
+		attribute.Int("lua.script_len", len(script)))
+	defer func() { sveltosotel.EndSpan(span, retErr) }()
 
 	if script == "" {
 		return "", nil

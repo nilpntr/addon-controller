@@ -34,7 +34,9 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	"github.com/projectsveltos/addon-controller/controllers/dependencymanager"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
@@ -49,7 +51,11 @@ import (
 func deployResources(ctx context.Context, c client.Client,
 	clusterNamespace, clusterName, applicant, _ string,
 	clusterType libsveltosv1beta1.ClusterType,
-	o deployer.Options, logger logr.Logger) error {
+	o deployer.Options, logger logr.Logger) (retErr error) {
+	ctx, span := sveltosotel.StartSpan(ctx, "feature.resources.deploy",
+		attribute.String("sveltos.cluster", clusterNamespace+"/"+clusterName),
+		attribute.String("sveltos.applicant", applicant))
+	defer func() { sveltosotel.EndSpan(span, retErr) }()
 
 	// Get ClusterSummary that requested this
 	clusterSummary, err := getClusterSummaryToDeploy(ctx, clusterNamespace, applicant, c, logger)

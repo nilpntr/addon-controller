@@ -29,7 +29,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	"github.com/projectsveltos/addon-controller/controllers/chartmanager"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
 	"github.com/projectsveltos/addon-controller/pkg/scope"
@@ -76,7 +78,11 @@ type feature struct {
 }
 
 func (r *ClusterSummaryReconciler) deployFeature(ctx context.Context, clusterSummaryScope *scope.ClusterSummaryScope,
-	f feature, logger logr.Logger) error {
+	f feature, logger logr.Logger) (retErr error) {
+	ctx, span := sveltosotel.StartSpan(ctx, "cs.deploy_feature",
+		attribute.String("sveltos.clustersummary", clusterSummaryScope.ClusterSummary.Name),
+		attribute.String("sveltos.feature", string(f.id)))
+	defer func() { sveltosotel.EndSpan(span, retErr) }()
 
 	clusterSummary := clusterSummaryScope.ClusterSummary
 

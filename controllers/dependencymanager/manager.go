@@ -32,7 +32,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	libsveltosset "github.com/projectsveltos/libsveltos/lib/set"
 )
@@ -521,6 +523,18 @@ func (m *instance) updateProfiles(ctx context.Context, c client.Client, logger l
 		m.chartMux.Unlock()
 
 		// Make API calls without holding the lock.
+		spCtx, sp := ctx, (func())(nil)
+		if len(toUpdate) > 0 {
+			var spanEnd func()
+			var sctx context.Context
+			var trSpan interface{ End(...interface{}) }
+			_ = trSpan
+			sctx, span := sveltosotel.StartSpan(ctx, "dependencymanager.update_profiles",
+				attribute.Int("sveltos.profiles_to_update", len(toUpdate)))
+			spCtx = sctx
+			spanEnd = func() { sveltosotel.EndSpan(span, nil) }
+			sp = spanEnd
+		}
 		succeeded := make([]corev1.ObjectReference, 0, len(toUpdate))
 		canceled := false
 		for i := range toUpdate {
@@ -535,9 +549,12 @@ func (m *instance) updateProfiles(ctx context.Context, c client.Client, logger l
 			profile := toUpdate[i]
 			clusters := clustersByProfile[profile]
 			logger.V(logs.LogDebug).Info(fmt.Sprintf("updating prerequestite profile %s/%s", profile.Namespace, profile.Name))
-			if err := m.updateProfileInstance(ctx, c, &profile, clusters); err == nil {
+			if err := m.updateProfileInstance(spCtx, c, &profile, clusters); err == nil {
 				succeeded = append(succeeded, profile)
 			}
+		}
+		if sp != nil {
+			sp()
 		}
 
 		// Remove successfully updated entries under the lock.

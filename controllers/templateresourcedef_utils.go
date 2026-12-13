@@ -25,7 +25,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
+	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	"github.com/projectsveltos/libsveltos/lib/k8s_utils"
 	libsveltostemplate "github.com/projectsveltos/libsveltos/lib/template"
 )
@@ -52,7 +54,10 @@ func getTemplateResourceName(ctx context.Context, clusterSummary *configv1beta1.
 // collectTemplateResourceRefs collects clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs
 // from management cluster
 func collectTemplateResourceRefs(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
-) (map[string]*unstructured.Unstructured, error) {
+) (res map[string]*unstructured.Unstructured, retErr error) {
+	ctx, span := sveltosotel.StartSpan(ctx, "template.collect_refs",
+		attribute.Int("sveltos.ref_count", len(clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs)))
+	defer func() { sveltosotel.EndSpan(span, retErr) }()
 
 	cache := getInitPassCache(ctx)
 	if cache == nil {

@@ -50,7 +50,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
+	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	"github.com/projectsveltos/addon-controller/controllers/chartmanager"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
@@ -544,6 +546,11 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 	conflictErrorMsg := ""
 	errorMsg := ""
 	reports = make([]libsveltosv1beta1.ResourceReport, 0)
+	ctx, span := sveltosotel.StartSpan(ctx, "resources.deploy_unstructured",
+		attribute.Int("sveltos.resource_count", len(referencedUnstructured)),
+		attribute.String("sveltos.feature", string(featureID)),
+		attribute.Bool("sveltos.mgmt_cluster", deployingToMgmtCluster))
+	defer func() { sveltosotel.EndSpan(span, nil) }()
 	for i := range referencedUnstructured {
 		policy := referencedUnstructured[i]
 
@@ -1400,7 +1407,11 @@ func setupRemoteConfigAndClient(isMgmtCluster bool, remoteConfig *rest.Config, r
 func processDeployedGVKs(ctx context.Context, isMgmtCluster bool, remoteConfig *rest.Config, remoteClient client.Client,
 	featureID libsveltosv1beta1.FeatureID, clusterSummary *configv1beta1.ClusterSummary, deployedGVKs []schema.GroupVersionKind,
 	currentPolicies map[string]libsveltosv1beta1.Resource, profile client.Object, logger logr.Logger,
-) ([]libsveltosv1beta1.ResourceReport, error) {
+) (res []libsveltosv1beta1.ResourceReport, retErr error) {
+	ctx, span := sveltosotel.StartSpan(ctx, "resources.cleanup_stale_gvks",
+		attribute.Bool("sveltos.mgmt_cluster", isMgmtCluster),
+		attribute.Int("sveltos.gvk_count", len(deployedGVKs)))
+	defer func() { sveltosotel.EndSpan(span, retErr) }()
 
 	undeployed := make([]libsveltosv1beta1.ResourceReport, 0)
 

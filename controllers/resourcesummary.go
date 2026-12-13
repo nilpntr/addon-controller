@@ -36,7 +36,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
+	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
 	driftdetection "github.com/projectsveltos/addon-controller/pkg/drift-detection"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
@@ -112,7 +114,11 @@ func getDriftDetectionNamespaceInMgmtCluster(sveltosNamespace string) string {
 func deployDriftDetectionManagerInCluster(ctx context.Context, c client.Client,
 	clusterNamespace, clusterName, applicant, featureID string,
 	clusterType libsveltosv1beta1.ClusterType, isPullMode, startInMgmtCluster bool,
-	logger logr.Logger) error {
+	logger logr.Logger) (retErr error) {
+	ctx, span := sveltosotel.StartSpan(ctx, "drift.deploy_manager",
+		attribute.String("sveltos.cluster", clusterNamespace+"/"+clusterName),
+		attribute.Bool("sveltos.agent_in_mgmt", startInMgmtCluster))
+	defer func() { sveltosotel.EndSpan(span, retErr) }()
 
 	logger = logger.WithValues("clustersummary", applicant)
 	logger = logger.WithValues("cluster", fmt.Sprintf("%s:%s/%s", clusterType, clusterNamespace, clusterName))

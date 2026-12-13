@@ -49,7 +49,9 @@ import (
 	"sigs.k8s.io/kustomize/kyaml/filesys"
 	"sigs.k8s.io/yaml"
 
+	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
@@ -75,7 +77,11 @@ var (
 // buildKustomization wraps krusty.MakeKustomizer with the following settings:
 // - load files from outside the kustomization.yaml root
 // - disable plugins except for the builtin ones
-func buildKustomization(fs filesys.FileSystem, dirPath string) (resmap.ResMap, error) {
+func buildKustomization(fs filesys.FileSystem, dirPath string) (res resmap.ResMap, retErr error) {
+	_, span := sveltosotel.StartSpan(context.Background(), "kustomize.build",
+		attribute.String("kustomize.path", dirPath))
+	defer func() { sveltosotel.EndSpan(span, retErr) }()
+
 	// Temporary workaround for concurrent map read and map write bug
 	// https://github.com/kubernetes-sigs/kustomize/issues/3659
 	kustomizeRenderMutex.Lock()
@@ -93,7 +99,11 @@ func buildKustomization(fs filesys.FileSystem, dirPath string) (resmap.ResMap, e
 func deployKustomizeRefs(ctx context.Context, c client.Client,
 	clusterNamespace, clusterName, applicant, _ string,
 	clusterType libsveltosv1beta1.ClusterType,
-	o deployer.Options, logger logr.Logger) error {
+	o deployer.Options, logger logr.Logger) (retErr error) {
+	ctx, span := sveltosotel.StartSpan(ctx, "feature.kustomize.deploy",
+		attribute.String("sveltos.cluster", clusterNamespace+"/"+clusterName),
+		attribute.String("sveltos.applicant", applicant))
+	defer func() { sveltosotel.EndSpan(span, retErr) }()
 
 	// Get ClusterSummary that requested this
 	clusterSummary, err := getClusterSummaryToDeploy(ctx, clusterNamespace, applicant, c, logger)

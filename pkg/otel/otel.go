@@ -1,0 +1,347 @@
+/*
+Copyright 2026. projectsveltos.io. All rights reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package otel
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
+)
+
+const tracerName = "github.com/projectsveltos/addon-controller"
+
+type tracerHolder struct {
+	t trace.Tracer
+}
+
+var (
+	tracingEnabled atomic.Bool
+	globalTracer   atomic.Pointer[tracerHolder]
+)
+
+func init() {
+	globalTracer.Store(&tracerHolder{t: noop.NewTracerProvider().Tracer(tracerName)})
+}
+
+// Config configures OpenTelemetry tracing for addon-controller.
+type Config struct {
+	ServiceName    string
+	ServiceVersion string
+	OTLPEndpoint   string
+	OTLPInsecure   bool
+	TraceFile      string
+	SampleRatio    float64
+}
+
+// Enabled reports whether OpenTelemetry tracing is active.
+// Hot paths can guard attribute allocation behind this fast atomic check.
+func Enabled() bool {
+	return tracingEnabled.Load()
+}
+
+// Tracer returns the active OpenTelemetry tracer (noop when disabled).
+func Tracer() trace.Tracer {
+	return globalTracer.Load().t
+}
+
+// StartSpan starts a span if tracing is enabled; otherwise returns ctx and a noop span
+// with minimal overhead.
+func StartSpan(ctx context.Context, name string, attrs ...attribute.KeyValue) (context.Context, trace.Span) {
+	if !tracingEnabled.Load() {
+		return ctx, noopSpan
+	}
+	if len(attrs) > 0 {
+		return Tracer().Start(ctx, name, trace.WithAttributes(attrs...))
+	}
+	return Tracer().Start(ctx, name)
+}
+
+// EndSpan records any error on span and ends it.
+func EndSpan(span trace.Span, err error) {
+	if !tracingEnabled.Load() || span == nil {
+		return
+	}
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	} else {
+		span.SetStatus(codes.Ok, "")
+	}
+	span.End()
+}
+
+var noopSpan = trace.SpanFromContext(context.Background())
+
+// Init initializes the global OpenTelemetry TracerProvider.
+// If neither OTLPEndpoint nor TraceFile is set, tracing remains disabled (zero overhead).
+func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) {
+	if cfg.OTLPEndpoint == "" && cfg.TraceFile == "" {
+		tracingEnabled.Store(false)
+		globalTracer.Store(&tracerHolder{t: noop.NewTracerProvider().Tracer(tracerName)})
+		return func(context.Context) error { return nil }, nil
+	}
+
+	if cfg.ServiceName == "" {
+		cfg.ServiceName = "sveltos-addon-controller"
+	}
+	if cfg.SampleRatio <= 0 || cfg.SampleRatio > 1 {
+		cfg.SampleRatio = 1.0
+	}
+
+	res, err := resource.New(ctx,
+		resource.WithAttributes(
+			semconv.ServiceName(cfg.ServiceName),
+			semconv.ServiceVersion(cfg.ServiceVersion),
+		),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create otel resource: %w", err)
+	}
+
+	opts := []sdktrace.TracerProviderOption{
+		sdktrace.WithResource(res),
+		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(cfg.SampleRatio))),
+	}
+
+	var closers []func() error
+
+	if cfg.OTLPEndpoint != "" {
+		grpcOpts := []otlptracegrpc.Option{
+			otlptracegrpc.WithEndpoint(cfg.OTLPEndpoint),
+		}
+		if cfg.OTLPInsecure {
+			grpcOpts = append(grpcOpts, otlptracegrpc.WithInsecure())
+		}
+		exp, expErr := otlptracegrpc.New(ctx, grpcOpts...)
+		if expErr != nil {
+			return nil, fmt.Errorf("create otlp trace exporter: %w", expErr)
+		}
+		opts = append(opts, sdktrace.WithBatcher(exp,
+			sdktrace.WithBatchTimeout(500*time.Millisecond),
+			sdktrace.WithMaxExportBatchSize(2048),
+			sdktrace.WithMaxQueueSize(32768),
+		))
+	}
+
+	if cfg.TraceFile != "" {
+		fileExp, fileErr := NewFileSpanExporter(cfg.TraceFile)
+		if fileErr != nil {
+			return nil, fmt.Errorf("create file trace exporter: %w", fileErr)
+		}
+		closers = append(closers, fileExp.Close)
+		opts = append(opts, sdktrace.WithBatcher(fileExp,
+			sdktrace.WithBatchTimeout(200*time.Millisecond),
+			sdktrace.WithMaxExportBatchSize(4096),
+			sdktrace.WithMaxQueueSize(65536),
+		))
+	}
+
+	tp := sdktrace.NewTracerProvider(opts...)
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{},
+		propagation.Baggage{},
+	))
+
+	globalTracer.Store(&tracerHolder{t: tp.Tracer(tracerName)})
+	tracingEnabled.Store(true)
+
+	shutdown := func(shutdownCtx context.Context) error {
+		tracingEnabled.Store(false)
+		err := tp.Shutdown(shutdownCtx)
+		for _, c := range closers {
+			if cerr := c(); cerr != nil && err == nil {
+				err = cerr
+			}
+		}
+		return err
+	}
+	return shutdown, nil
+}
+
+// SpanRecord is the compact JSON representation written by FileSpanExporter.
+type SpanRecord struct {
+	TraceID           string         `json:"traceId"`
+	SpanID            string         `json:"spanId"`
+	ParentSpanID      string         `json:"parentSpanId,omitempty"`
+	Name              string         `json:"name"`
+	StartTimeUnixNano int64          `json:"startTimeUnixNano"`
+	EndTimeUnixNano   int64          `json:"endTimeUnixNano"`
+	DurationMs        float64        `json:"durationMs"`
+	Status            string         `json:"status"`
+	Error             string         `json:"error,omitempty"`
+	Attributes        map[string]any `json:"attributes,omitempty"`
+}
+
+// FileSpanExporter writes finished spans as NDJSON lines to a local file for
+// deterministic benchmarking and trace waterfall analysis.
+type FileSpanExporter struct {
+	mu     sync.Mutex
+	file   *os.File
+	writer *bufio.Writer
+	closed bool
+}
+
+// NewFileSpanExporter creates or truncates path for NDJSON span output.
+func NewFileSpanExporter(path string) (*FileSpanExporter, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	return &FileSpanExporter{
+		file:   f,
+		writer: bufio.NewWriterSize(f, 256*1024),
+	}, nil
+}
+
+// ExportSpans encodes spans as NDJSON lines and flushes the buffer.
+func (e *FileSpanExporter) ExportSpans(_ context.Context, spans []sdktrace.ReadOnlySpan) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil
+	}
+
+	enc := json.NewEncoder(e.writer)
+	for _, s := range spans {
+		rec := SpanRecord{
+			TraceID:           s.SpanContext().TraceID().String(),
+			SpanID:            s.SpanContext().SpanID().String(),
+			Name:              s.Name(),
+			StartTimeUnixNano: s.StartTime().UnixNano(),
+			EndTimeUnixNano:   s.EndTime().UnixNano(),
+			DurationMs:        float64(s.EndTime().Sub(s.StartTime()).Nanoseconds()) / 1e6,
+			Status:            s.Status().Code.String(),
+		}
+		if s.Parent().IsValid() {
+			rec.ParentSpanID = s.Parent().SpanID().String()
+		}
+		if s.Status().Code == codes.Error && s.Status().Description != "" {
+			rec.Error = s.Status().Description
+		}
+		if attrs := s.Attributes(); len(attrs) > 0 {
+			rec.Attributes = make(map[string]any, len(attrs))
+			for _, kv := range attrs {
+				rec.Attributes[string(kv.Key)] = kv.Value.AsInterface()
+			}
+		}
+		if err := enc.Encode(rec); err != nil {
+			return err
+		}
+	}
+	return e.writer.Flush()
+}
+
+// Shutdown flushes and closes the underlying trace file.
+func (e *FileSpanExporter) Shutdown(_ context.Context) error {
+	return e.Close()
+}
+
+// Close flushes and closes the file.
+func (e *FileSpanExporter) Close() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil
+	}
+	e.closed = true
+	flushErr := e.writer.Flush()
+	closeErr := e.file.Close()
+	if flushErr != nil {
+		return flushErr
+	}
+	return closeErr
+}
+
+// WrapTransport wraps an http.RoundTripper to emit lightweight OpenTelemetry spans
+// for Kubernetes API calls (tagging discovery requests and HTTP status codes/conflicts).
+func WrapTransport(clusterRole string, rt http.RoundTripper) http.RoundTripper {
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	return &k8sTracingTransport{
+		clusterRole: clusterRole,
+		base:        rt,
+	}
+}
+
+type k8sTracingTransport struct {
+	clusterRole string
+	base        http.RoundTripper
+}
+
+func (t *k8sTracingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !tracingEnabled.Load() {
+		return t.base.RoundTrip(req)
+	}
+	path := req.URL.Path
+	// Skip long-lived watch streams so we don't hold open spans indefinitely.
+	if req.URL.Query().Get("watch") == "true" {
+		return t.base.RoundTrip(req)
+	}
+
+	isDiscovery := path == "/api" || path == "/apis" || path == "/version" ||
+		(req.Method == http.MethodGet && (strings.Count(path, "/") == 2 && strings.HasPrefix(path, "/api/") ||
+			strings.Count(path, "/") == 3 && strings.HasPrefix(path, "/apis/")))
+
+	spanName := "k8s.api"
+	if isDiscovery {
+		spanName = "k8s.discovery"
+	}
+
+	ctx, span := Tracer().Start(req.Context(), spanName,
+		trace.WithAttributes(
+			attribute.String("k8s.cluster_role", t.clusterRole),
+			attribute.String("http.method", req.Method),
+			attribute.String("url.path", path),
+			attribute.Bool("k8s.is_discovery", isDiscovery),
+		),
+	)
+	resp, err := t.base.RoundTrip(req.WithContext(ctx))
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		span.End()
+		return resp, err
+	}
+	span.SetAttributes(attribute.Int("http.status_code", resp.StatusCode))
+	if resp.StatusCode >= 400 {
+		span.SetStatus(codes.Error, resp.Status)
+	} else {
+		span.SetStatus(codes.Ok, "")
+	}
+	span.End()
+	return resp, nil
+}

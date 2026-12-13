@@ -43,7 +43,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
+	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/cel"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
@@ -258,7 +260,11 @@ type prometheusData struct {
 // ValidateHealthPolicies runs all validateDeployment checks registered for the feature (Helm/Kustomize/Resources)
 func ValidateHealthPolicies(ctx context.Context, mgmtClient client.Client, clusterSummary *configv1beta1.ClusterSummary,
 	sveltosNamespace string, remoteConfig *rest.Config, validateHealths []libsveltosv1beta1.ValidateHealth,
-	featureID libsveltosv1beta1.FeatureID, isDelete bool, logger logr.Logger) error {
+	featureID libsveltosv1beta1.FeatureID, isDelete bool, logger logr.Logger) (retErr error) {
+	ctx, span := sveltosotel.StartSpan(ctx, "health.validate_policies",
+		attribute.Int("sveltos.check_count", len(validateHealths)),
+		attribute.String("sveltos.feature", string(featureID)))
+	defer func() { sveltosotel.EndSpan(span, retErr) }()
 
 	// If SveltosCluster is in pull mode, this will done by the agent in the managed cluster
 	if remoteConfig == nil {
@@ -667,6 +673,8 @@ func isHealthyBasedOnCELRules(resource *unstructured.Unstructured, rules []libsv
 func isHealthyBasedOnLua(resource *unstructured.Unstructured, script string,
 	metricsData map[string]float64, logger logr.Logger,
 ) (healthy bool, msg string, err error) {
+	_, span := sveltosotel.StartSpan(context.Background(), "lua.health_eval")
+	defer func() { sveltosotel.EndSpan(span, err) }()
 
 	if script == "" {
 		return true, "", nil
