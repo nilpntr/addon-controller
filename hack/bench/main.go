@@ -93,6 +93,8 @@ var (
 	numClusters    = flag.Int("clusters", 20, "number of SveltosClusters for fan-out benchmarks")
 	timeout        = flag.Duration("timeout", 180*time.Second, "per-benchmark timeout")
 	onlyFilter     = flag.String("only", "", "optional comma-separated list of benchmark names to run")
+	soakDuration   = flag.Duration("soak-duration", 0, "if >0, run mother-cluster chaos/soak test for this duration instead of the 16-op suite")
+	pprofAddr      = flag.String("pprof-addr", "", "optional controller pprof address (e.g. 127.0.0.1:6060) sampled during soak")
 )
 
 func main() {
@@ -136,6 +138,11 @@ func main() {
 
 	// Wait a moment for controller informers to settle on clusters
 	time.Sleep(1 * time.Second)
+
+	if *soakDuration > 0 {
+		runMotherClusterSoak(ctx, c, *benchNS, helmRepoURL, *numClusters, *soakDuration, *pprofAddr, *reportFile, *label)
+		return
+	}
 
 	suiteStart := time.Now()
 	report := &BenchReport{

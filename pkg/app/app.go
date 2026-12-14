@@ -67,6 +67,7 @@ import (
 	"github.com/projectsveltos/addon-controller/controllers/dependencymanager"
 	"github.com/projectsveltos/addon-controller/internal/telemetry"
 	"github.com/projectsveltos/addon-controller/pkg/fastdeployer"
+	"github.com/projectsveltos/addon-controller/pkg/k8scache"
 	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
@@ -821,11 +822,21 @@ func startControllersAndWatchers(ctx context.Context, mgr manager.Manager) {
 	watchersForCAPI = append(watchersForCAPI, clusterSummaryReconciler)
 	watchersForFlux = append(watchersForFlux, clusterSummaryReconciler)
 
-	// Ensure process-wide dynamic GVK reflectors are stopped cleanly on manager shutdown.
+	// Ensure process-wide dynamic GVK reflectors are stopped and idle k8scache entries
+	// (e.g. rotated tokens) are periodically swept and closed on manager shutdown.
 	_ = mgr.Add(manager.RunnableFunc(func(runCtx context.Context) error {
-		<-runCtx.Done()
-		controllers.StopAllWatchers()
-		return nil
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				controllers.StopAllWatchers()
+				k8scache.Default().Clear()
+				return nil
+			case <-ticker.C:
+				k8scache.Default().EvictExpired()
+			}
+		}
 	}))
 
 	// Pre-warm core informers once the cache starts so the first reconciliation does not

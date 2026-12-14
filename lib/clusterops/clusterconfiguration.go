@@ -24,6 +24,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -38,21 +39,28 @@ var (
 	ccLocks       [ccLockShards]sync.Mutex
 	ccAPIReaderMu sync.RWMutex
 	ccAPIReader   client.Reader
+	ccMgmtClient  client.Client
 )
 
 // SetClusterConfigurationAPIReader registers an uncached API reader used on conflict
-// retries inside UpdateClusterConfiguration so retries never re-read a stale informer cache.
-func SetClusterConfigurationAPIReader(r client.Reader) {
+// retries inside UpdateClusterConfiguration when c matches mgmtClient, so retries never
+// re-read a stale informer cache in production while isolated fake clients in tests stay unaffected.
+func SetClusterConfigurationAPIReader(mgmtClient client.Client, r client.Reader) {
 	ccAPIReaderMu.Lock()
+	ccMgmtClient = mgmtClient
 	ccAPIReader = r
 	ccAPIReaderMu.Unlock()
 }
 
-func getCCAPIReader() client.Reader {
+func getCCAPIReaderFor(c client.Client) client.Reader {
 	ccAPIReaderMu.RLock()
 	r := ccAPIReader
+	mc := ccMgmtClient
 	ccAPIReaderMu.RUnlock()
-	return r
+	if r != nil && (mc == nil || c == mc) {
+		return r
+	}
+	return nil
 }
 
 // LockClusterConfiguration acquires an in-process per-ClusterConfiguration striped mutex
@@ -87,7 +95,7 @@ func UpdateClusterConfiguration(ctx context.Context, c client.Client, isDryRun, 
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		reader := client.Reader(c)
 		if attempt > 0 {
-			if live := getCCAPIReader(); live != nil {
+			if live := getCCAPIReaderFor(c); live != nil {
 				reader = live
 			}
 		}
@@ -111,16 +119,62 @@ func UpdateClusterConfiguration(ctx context.Context, c client.Client, isDryRun, 
 		index, err = configv1beta1.GetClusterConfigurationSectionIndex(clusterConfiguration, profileRef.Kind,
 			profileRef.Name)
 		if err != nil {
-			return err
+			if clean {
+				return nil
+			}
+			// If section is missing on a cached read, re-read live before upserting so we
+			// never duplicate an entry or livelock if another profile recreated the object.
+			if live := getCCAPIReaderFor(c); live != nil && reader != live {
+				if liveErr := live.Get(ctx, types.NamespacedName{Namespace: clusterNamespace, Name: ccName}, clusterConfiguration); liveErr == nil {
+					index, err = configv1beta1.GetClusterConfigurationSectionIndex(clusterConfiguration, profileRef.Kind, profileRef.Name)
+				}
+			}
+			if err != nil {
+				// Restore OwnerReference too when self-healing a missing section so deleting
+				// another owning profile cannot drop this ClusterConfiguration.
+				if profileRef.UID != "" {
+					hasOwner := false
+					for i := range clusterConfiguration.OwnerReferences {
+						if clusterConfiguration.OwnerReferences[i].UID == profileRef.UID {
+							hasOwner = true
+							break
+						}
+					}
+					if !hasOwner {
+						clusterConfiguration.OwnerReferences = append(clusterConfiguration.OwnerReferences, metav1.OwnerReference{
+							APIVersion: configv1beta1.GroupVersion.String(),
+							Kind:       profileRef.Kind,
+							Name:       profileRef.Name,
+							UID:        profileRef.UID,
+						})
+						if updErr := c.Update(ctx, clusterConfiguration); updErr != nil {
+							return updErr
+						}
+					}
+				}
+				if profileRef.Kind == configv1beta1.ClusterProfileKind {
+					clusterConfiguration.Status.ClusterProfileResources = append(
+						clusterConfiguration.Status.ClusterProfileResources,
+						configv1beta1.ClusterProfileResource{ClusterProfileName: profileRef.Name},
+					)
+					index = len(clusterConfiguration.Status.ClusterProfileResources) - 1
+				} else {
+					clusterConfiguration.Status.ProfileResources = append(
+						clusterConfiguration.Status.ProfileResources,
+						configv1beta1.ProfileResource{ProfileName: profileRef.Name},
+					)
+					index = len(clusterConfiguration.Status.ProfileResources) - 1
+				}
+			}
 		}
 
+		var features *[]configv1beta1.Feature
 		if profileRef.Kind == configv1beta1.ClusterProfileKind {
-			return updateClusterProfileResources(ctx, c, profileRef, clusterConfiguration,
-				index, featureID, policyDeployed, chartDeployed)
+			features = &clusterConfiguration.Status.ClusterProfileResources[index].Features
 		} else {
-			return updateProfileResources(ctx, c, profileRef, clusterConfiguration,
-				index, featureID, policyDeployed, chartDeployed)
+			features = &clusterConfiguration.Status.ProfileResources[index].Features
 		}
+		return updateFeatureResources(ctx, c, clusterConfiguration, features, featureID, policyDeployed, chartDeployed)
 	})
 
 	return err
@@ -131,26 +185,24 @@ func getClusterConfigurationName(clusterName string, clusterType libsveltosv1bet
 	return strings.ToLower(string(clusterType)) + nameSeparator + clusterName
 }
 
-func updateClusterProfileResources(ctx context.Context, c client.Client, profileRef *corev1.ObjectReference,
-	clusterConfiguration *configv1beta1.ClusterConfiguration, index int,
+func updateFeatureResources(ctx context.Context, c client.Client,
+	clusterConfiguration *configv1beta1.ClusterConfiguration, features *[]configv1beta1.Feature,
 	featureID libsveltosv1beta1.FeatureID, policyDeployed []configv1beta1.DeployedResource,
 	chartDeployed []configv1beta1.Chart) error {
 
 	isPresent := false
-
-	profileResources := &clusterConfiguration.Status.ClusterProfileResources[index]
-	for i := range profileResources.Features {
-		if profileResources.Features[i].FeatureID == featureID {
+	for i := range *features {
+		if (*features)[i].FeatureID == featureID {
 			if len(policyDeployed) == 0 && len(chartDeployed) == 0 &&
-				len(profileResources.Features[i].Resources) == 0 &&
-				len(profileResources.Features[i].Charts) == 0 {
+				len((*features)[i].Resources) == 0 &&
+				len((*features)[i].Charts) == 0 {
 				return nil
 			}
 			if policyDeployed != nil {
-				profileResources.Features[i].Resources = policyDeployed
+				(*features)[i].Resources = policyDeployed
 			}
 			if chartDeployed != nil {
-				profileResources.Features[i].Charts = chartDeployed
+				(*features)[i].Charts = chartDeployed
 			}
 			isPresent = true
 			break
@@ -161,53 +213,11 @@ func updateClusterProfileResources(ctx context.Context, c client.Client, profile
 		if len(policyDeployed) == 0 && len(chartDeployed) == 0 {
 			return nil
 		}
-		if profileResources.Features == nil {
-			profileResources.Features = make([]configv1beta1.Feature, 0)
+		if *features == nil {
+			*features = make([]configv1beta1.Feature, 0)
 		}
-		profileResources.Features = append(
-			profileResources.Features,
-			configv1beta1.Feature{FeatureID: featureID, Resources: policyDeployed, Charts: chartDeployed},
-		)
-	}
-
-	return c.Status().Update(ctx, clusterConfiguration)
-}
-
-func updateProfileResources(ctx context.Context, c client.Client, _ *corev1.ObjectReference,
-	clusterConfiguration *configv1beta1.ClusterConfiguration, index int,
-	featureID libsveltosv1beta1.FeatureID, policyDeployed []configv1beta1.DeployedResource,
-	chartDeployed []configv1beta1.Chart) error {
-
-	isPresent := false
-
-	profileResources := &clusterConfiguration.Status.ProfileResources[index]
-	for i := range profileResources.Features {
-		if profileResources.Features[i].FeatureID == featureID {
-			if len(policyDeployed) == 0 && len(chartDeployed) == 0 &&
-				len(profileResources.Features[i].Resources) == 0 &&
-				len(profileResources.Features[i].Charts) == 0 {
-				return nil
-			}
-			if policyDeployed != nil {
-				profileResources.Features[i].Resources = policyDeployed
-			}
-			if chartDeployed != nil {
-				profileResources.Features[i].Charts = chartDeployed
-			}
-			isPresent = true
-			break
-		}
-	}
-
-	if !isPresent {
-		if len(policyDeployed) == 0 && len(chartDeployed) == 0 {
-			return nil
-		}
-		if profileResources.Features == nil {
-			profileResources.Features = make([]configv1beta1.Feature, 0)
-		}
-		profileResources.Features = append(
-			profileResources.Features,
+		*features = append(
+			*features,
 			configv1beta1.Feature{FeatureID: featureID, Resources: policyDeployed, Charts: chartDeployed},
 		)
 	}

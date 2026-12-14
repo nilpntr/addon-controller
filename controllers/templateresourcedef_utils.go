@@ -31,12 +31,12 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/pkg/k8scache"
 	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	libsveltostemplate "github.com/projectsveltos/libsveltos/lib/template"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // The TemplateResource namespace can be specified or it will inherit the cluster namespace
@@ -225,7 +225,7 @@ func fetchCachedTemplateResource(ctx context.Context, restConfig *rest.Config,
 				if err := mgmtClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, typed); err != nil {
 					// Helm release secrets (type=helm.sh/release.v1) are excluded from the
 					// informer cache; fall back to the dynamic client on Secret NotFound.
-					if !(gvk == secretGVK && apierrors.IsNotFound(err)) {
+					if gvk != secretGVK || !apierrors.IsNotFound(err) {
 						return nil, err
 					}
 				} else {

@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 
@@ -78,5 +79,32 @@ func TestFileSpanExporterAndLifecycle(t *testing.T) {
 	}
 	if records[0].TraceID != records[1].TraceID {
 		t.Fatalf("expected same traceId for parent and child: %s vs %s", records[0].TraceID, records[1].TraceID)
+	}
+}
+
+func TestOTLPUnreachableEndpointAndURLHandling(t *testing.T) {
+	for _, endpoint := range []string{"http://127.0.0.1:1", "127.0.0.1:1"} {
+		t.Run(endpoint, func(t *testing.T) {
+			shutdown, err := sveltosotel.Init(context.Background(), sveltosotel.Config{
+				ServiceName:  "test-otlp-resilience",
+				OTLPEndpoint: endpoint,
+				OTLPInsecure: true,
+				SampleRatio:  1.0,
+			})
+			if err != nil {
+				t.Fatalf("Init(%q) failed: %v", endpoint, err)
+			}
+			_, span := sveltosotel.StartSpan(context.Background(), "test.op")
+			sveltosotel.EndSpan(span, nil)
+
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			// Shutdown may return an export error when collector is down, but MUST return
+			// promptly without hanging or leaving tracingEnabled stuck true.
+			_ = shutdown(shutdownCtx)
+			if sveltosotel.Enabled() {
+				t.Fatal("expected tracingEnabled=false after shutdown")
+			}
+		})
 	}
 }

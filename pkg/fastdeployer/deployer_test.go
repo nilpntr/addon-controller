@@ -159,3 +159,78 @@ func BenchmarkFastDeployerThroughput(b *testing.B) {
 			libsveltosv1beta1.ClusterTypeSveltos, false)
 	}
 }
+
+func TestFastDeployerForceRedeployBypassesSameHashDedupe(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	d := fastdeployer.New(ctx, logr.Discard(), nil, 2)
+	_ = d.RegisterFeatureID(string(libsveltosv1beta1.FeatureResources))
+
+	hash := []byte{1, 2, 3, 4}
+
+	// 1. Normal mode: same hash while in progress is deduplicated (1 run).
+	started1 := make(chan struct{}, 1)
+	release1 := make(chan struct{})
+	done1 := make(chan struct{}, 2)
+	var runs1 atomic.Int32
+	d.SetOnComplete(func(_, _, _, _ string, _ libsveltosv1beta1.ClusterType, _ bool, _ error) {
+		done1 <- struct{}{}
+	})
+	h1 := func(_ context.Context, _ client.Client, _, _, _, _ string, _ libsveltosv1beta1.ClusterType, _ deployer.Options, _ logr.Logger) error {
+		if runs1.Add(1) == 1 {
+			started1 <- struct{}{}
+			<-release1
+		}
+		return nil
+	}
+	normalOpts := deployer.Options{HandlerOptions: map[string]any{"configurationHash": hash}}
+	_ = d.Deploy(ctx, "ns", "c", "cs-dedupe", string(libsveltosv1beta1.FeatureResources),
+		libsveltosv1beta1.ClusterTypeSveltos, false, h1, nil, normalOpts)
+	<-started1
+	_ = d.Deploy(ctx, "ns", "c", "cs-dedupe", string(libsveltosv1beta1.FeatureResources),
+		libsveltosv1beta1.ClusterTypeSveltos, false, h1, nil, normalOpts)
+	close(release1)
+	select {
+	case <-done1:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for dedupe run")
+	}
+	if runs1.Load() != 1 {
+		t.Fatalf("expected same-hash normal deploy to dedupe to 1 run, got %d", runs1.Load())
+	}
+
+	// 2. ForceRedeployOption (e.g. DriftDetection): same hash while in progress MUST re-run (2 runs).
+	started2 := make(chan struct{}, 1)
+	release2 := make(chan struct{})
+	done2 := make(chan struct{}, 2)
+	var runs2 atomic.Int32
+	d.SetOnComplete(func(_, _, _, _ string, _ libsveltosv1beta1.ClusterType, _ bool, _ error) {
+		done2 <- struct{}{}
+	})
+	h2 := func(_ context.Context, _ client.Client, _, _, _, _ string, _ libsveltosv1beta1.ClusterType, _ deployer.Options, _ logr.Logger) error {
+		if runs2.Add(1) == 1 {
+			started2 <- struct{}{}
+			<-release2
+		}
+		return nil
+	}
+	driftOpts := deployer.Options{HandlerOptions: map[string]any{
+		"configurationHash":              hash,
+		fastdeployer.ForceRedeployOption: true,
+	}}
+	_ = d.Deploy(ctx, "ns", "c", "cs-drift", string(libsveltosv1beta1.FeatureResources),
+		libsveltosv1beta1.ClusterTypeSveltos, false, h2, nil, driftOpts)
+	<-started2
+	_ = d.Deploy(ctx, "ns", "c", "cs-drift", string(libsveltosv1beta1.FeatureResources),
+		libsveltosv1beta1.ClusterTypeSveltos, false, h2, nil, driftOpts)
+	close(release2)
+	select {
+	case <-done2:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for drift forced redeploy")
+	}
+	if runs2.Load() != 2 {
+		t.Fatalf("expected ForceRedeployOption to execute 2 runs, got %d", runs2.Load())
+	}
+}

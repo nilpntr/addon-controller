@@ -253,17 +253,13 @@ func clusterConfigurationFetcher(ctx context.Context, c client.Client,
 			first = false
 			return clusterConfiguration, nil
 		}
-		if managementClusterAPIReader != nil {
-			live := &configv1beta1.ClusterConfiguration{}
-			if err := managementClusterAPIReader.Get(ctx,
-				types.NamespacedName{Namespace: clusterConfiguration.Namespace, Name: clusterConfiguration.Name},
-				live); err == nil {
-				return live, nil
-			} else if apierrors.IsNotFound(err) {
-				return nil, err
-			}
+		live := &configv1beta1.ClusterConfiguration{}
+		if err := liveReaderFor(c).Get(ctx,
+			types.NamespacedName{Namespace: clusterConfiguration.Namespace, Name: clusterConfiguration.Name},
+			live); err != nil {
+			return nil, err
 		}
-		return getClusterConfiguration(ctx, c, clusterConfiguration.Namespace, clusterConfiguration.Name)
+		return live, nil
 	}
 }
 
@@ -317,6 +313,17 @@ func updateClusterConfigurationWithProfile(ctx context.Context, c client.Client,
 
 	unlock := clusterops.LockClusterConfiguration(clusterConfiguration.Namespace, clusterConfiguration.Name)
 	defer unlock()
+
+	// Refresh live state before checking OwnerReferences/Status so a stale cached
+	// ClusterConfiguration after rapid unmatch -> re-match never skips restoring ownership.
+	live := &configv1beta1.ClusterConfiguration{}
+	if err := liveReaderFor(c).Get(ctx,
+		types.NamespacedName{Namespace: clusterConfiguration.Namespace, Name: clusterConfiguration.Name},
+		live); err == nil {
+		clusterConfiguration = live
+	} else if !apierrors.IsNotFound(err) {
+		return err
+	}
 
 	latest, err := updateClusterConfigurationOwnerReferences(ctx, c, profile, clusterConfiguration)
 	if err != nil {
@@ -605,16 +612,13 @@ func cleanClusterConfigurationOwnerReferences(ctx context.Context, c client.Clie
 	}
 
 	deleted := false
-	attempt := 0
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		deleted = false
-		reader := client.Reader(c)
-		if attempt > 0 {
-			reader = liveReaderFor(c)
-		}
-		attempt++
+		// Always read from the live API server (when available) before deciding whether
+		// this profile is the last owner, so a stale informer cache missing a recently
+		// added concurrent owner can never trigger a premature Delete.
 		currentClusterConfiguration := &configv1beta1.ClusterConfiguration{}
-		err := reader.Get(ctx, types.NamespacedName{
+		err := liveReaderFor(c).Get(ctx, types.NamespacedName{
 			Namespace: clusterConfiguration.Namespace,
 			Name:      clusterConfiguration.Name,
 		}, currentClusterConfiguration)
@@ -632,7 +636,18 @@ func cleanClusterConfigurationOwnerReferences(ctx context.Context, c client.Clie
 
 		currentClusterConfiguration.OwnerReferences = util.RemoveOwnerRef(currentClusterConfiguration.OwnerReferences, ownerRef)
 		if len(currentClusterConfiguration.OwnerReferences) == 0 {
-			if err := c.Delete(ctx, currentClusterConfiguration); err != nil {
+			var delOpts []client.DeleteOption
+			precond := client.Preconditions{}
+			if uid := currentClusterConfiguration.UID; uid != "" {
+				precond.UID = &uid
+			}
+			if rv := currentClusterConfiguration.ResourceVersion; rv != "" {
+				precond.ResourceVersion = &rv
+			}
+			if precond.UID != nil || precond.ResourceVersion != nil {
+				delOpts = append(delOpts, precond)
+			}
+			if err := c.Delete(ctx, currentClusterConfiguration, delOpts...); err != nil {
 				if apierrors.IsNotFound(err) {
 					deleted = true
 					return nil
@@ -896,12 +911,14 @@ func createClusterSummary(ctx context.Context, c client.Client, profileScope *sc
 	}
 
 	clusterSummary.Spec.ClusterType = clusterproxy.GetClusterType(cluster)
-	// Always clone Labels and Annotations so concurrent fan-out goroutines never alias
-	// or mutate profileScope.Profile's live maps (prevents concurrent map write crashes).
 	clusterSummary.Labels = maps.Clone(profileScope.Profile.GetLabels())
 	addClusterSummaryLabels(clusterSummary, profileScope, cluster)
-	// Copy annotation. Paused annotation might be set on ClusterProfile.
 	clusterSummary.Annotations = maps.Clone(profileScope.Profile.GetAnnotations())
+	// Only attach the finalizer atomically when tenant labels are valid; otherwise
+	// reconcileDelete's blockOnInvalidTenantIdentity would wedge deletion.
+	if validateClusterSummaryAdmin(clusterSummary) == nil {
+		clusterSummary.Finalizers = []string{configv1beta1.ClusterSummaryFinalizer}
+	}
 
 	return c.Create(ctx, clusterSummary)
 }
@@ -928,7 +945,7 @@ func updateClusterSummaries(ctx context.Context, c client.Client, profileScope *
 		)
 		emptyUpdating := &libsveltosset.Set{}
 		runOne := func(cluster *corev1.ObjectReference) {
-			logger := profileScope.Logger.WithValues("cluster",
+			logger := profileScope.WithValues("cluster",
 				fmt.Sprintf("%s:%s/%s", cluster.Kind, cluster.Namespace, cluster.Name))
 			outcome, err := updateClusterSummaryInstanceForCluster(ctx, c, cluster, profileScope,
 				emptyUpdating, logger)
@@ -1492,7 +1509,7 @@ func createClusterReport(ctx context.Context, c client.Client, profile client.Ob
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: cluster.Namespace,
 			Name:      clusterReportName,
-			Labels: lbls,
+			Labels:    lbls,
 			OwnerReferences: []metav1.OwnerReference{
 				{
 					Kind:       profile.GetObjectKind().GroupVersionKind().Kind,

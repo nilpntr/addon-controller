@@ -41,7 +41,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
-	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/pkg/k8scache"
 	"github.com/projectsveltos/addon-controller/pkg/luapool"
@@ -51,6 +50,7 @@ import (
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	sveltoslua "github.com/projectsveltos/libsveltos/lib/lua"
 	libsveltostemplate "github.com/projectsveltos/libsveltos/lib/template"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (

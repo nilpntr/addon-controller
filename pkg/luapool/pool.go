@@ -50,9 +50,9 @@ type protoEntry struct {
 }
 
 var (
-	protoMu    sync.Mutex
-	protoMap   = make(map[[32]byte]*list.Element, 64)
-	protoLRU   = list.New()
+	protoMu  sync.Mutex
+	protoMap = make(map[[32]byte]*list.Element, 64)
+	protoLRU = list.New()
 )
 
 // Compile returns a cached immutable compiled *lua.FunctionProto for script.

@@ -601,14 +601,15 @@ func (s *discardingStore) Replace(list []interface{}, _ string) error {
 	}
 	// Synthesize Delete notifications for any objects removed during the watch gap.
 	for ref := range s.entries {
-		if _, stillPresent := next[ref]; !stillPresent {
-			deleted := &unstructured.Unstructured{}
-			deleted.SetAPIVersion(ref.APIVersion)
-			deleted.SetKind(ref.Kind)
-			deleted.SetNamespace(ref.Namespace)
-			deleted.SetName(ref.Name)
-			notify = append(notify, notification{oldGen: nil, obj: deleted})
+		if _, stillPresent := next[ref]; stillPresent {
+			continue
 		}
+		deleted := &unstructured.Unstructured{}
+		deleted.SetAPIVersion(ref.APIVersion)
+		deleted.SetKind(ref.Kind)
+		deleted.SetNamespace(ref.Namespace)
+		deleted.SetName(ref.Name)
+		notify = append(notify, notification{oldGen: nil, obj: deleted})
 	}
 	s.entries = next
 	s.mu.Unlock()

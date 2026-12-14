@@ -82,7 +82,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
-	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/controllers/chartmanager"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
@@ -96,6 +95,7 @@ import (
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	"github.com/projectsveltos/libsveltos/lib/patcher"
 	"github.com/projectsveltos/libsveltos/lib/pullmode"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 var (
@@ -355,15 +355,17 @@ func undeployHelmCharts(ctx context.Context, c client.Client,
 	clusterType libsveltosv1beta1.ClusterType,
 	o deployer.Options, logger logr.Logger) error {
 
-	// Get ClusterSummary that requested this
+	// Read ClusterSummary via liveReaderFor so an undeploy running milliseconds after a
+	// deploy finished never sees a stale informer cache missing Status.HelmReleaseSummaries.
 	clusterSummary := &configv1beta1.ClusterSummary{}
-	err := c.Get(ctx, types.NamespacedName{Namespace: clusterNamespace, Name: applicant}, clusterSummary)
+	err := liveReaderFor(c).Get(ctx, types.NamespacedName{Namespace: clusterNamespace, Name: applicant}, clusterSummary)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
 		return err
 	}
+	clusterSummary.SetGroupVersionKind(configv1beta1.GroupVersion.WithKind(configv1beta1.ClusterSummaryKind))
 
 	adminNamespace, adminName := getClusterSummaryAdmin(clusterSummary)
 	logger = logger.WithValues("cluster", fmt.Sprintf("%s/%s", clusterNamespace, clusterName))

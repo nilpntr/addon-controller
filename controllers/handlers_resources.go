@@ -34,17 +34,17 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
-	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	"github.com/projectsveltos/addon-controller/controllers/dependencymanager"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
 	"github.com/projectsveltos/libsveltos/lib/deployer"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	pullmode "github.com/projectsveltos/libsveltos/lib/pullmode"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func deployResources(ctx context.Context, c client.Client,
@@ -462,14 +462,17 @@ func undeployResources(ctx context.Context, c client.Client,
 	clusterType libsveltosv1beta1.ClusterType,
 	o deployer.Options, logger logr.Logger) error {
 
-	// Get ClusterSummary that requested this
-	clusterSummary, err := configv1beta1.GetClusterSummary(ctx, c, clusterNamespace, applicant)
+	// Read ClusterSummary via liveReaderFor so an undeploy running milliseconds after a
+	// deploy finished never sees a stale informer cache missing Status.DeployedGVKs.
+	clusterSummary := &configv1beta1.ClusterSummary{}
+	err := liveReaderFor(c).Get(ctx, types.NamespacedName{Namespace: clusterNamespace, Name: applicant}, clusterSummary)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
 		return err
 	}
+	clusterSummary.SetGroupVersionKind(configv1beta1.GroupVersion.WithKind(configv1beta1.ClusterSummaryKind))
 
 	adminNamespace, adminName := getClusterSummaryAdmin(clusterSummary)
 	logger = logger.WithValues("cluster", fmt.Sprintf("%s/%s", clusterNamespace, clusterName)).

@@ -31,6 +31,7 @@ import (
 	"math"
 	"net/http"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -185,26 +186,80 @@ func (e *Entry) dynamicResourceInterface(dyn dynamic.Interface, gvk schema.Group
 	return dr, mapping, nil
 }
 
+const defaultIdleTTL = 15 * time.Minute
+
 type cacheNode struct {
-	key   [32]byte
-	entry *Entry
+	key      [32]byte
+	entry    *Entry
+	lastUsed time.Time
 }
 
 type Cache struct {
 	mu      sync.Mutex
 	entries map[[32]byte]*list.Element
 	lru     *list.List
+	idleTTL time.Duration
 	sf      singleflight.Group
 }
 
 var defaultCache = NewCache()
 
-// NewCache creates an empty Cache.
+// NewCache creates an empty Cache with defaultIdleTTL eviction for rotated tokens/stale clusters.
 func NewCache() *Cache {
 	return &Cache{
 		entries: make(map[[32]byte]*list.Element),
 		lru:     list.New(),
+		idleTTL: defaultIdleTTL,
 	}
+}
+
+// SetIdleTTL overrides the idle expiration duration for cached entries (<=0 disables TTL eviction).
+func (c *Cache) SetIdleTTL(d time.Duration) {
+	c.mu.Lock()
+	c.idleTTL = d
+	c.mu.Unlock()
+}
+
+// Len returns the number of entries currently cached.
+func (c *Cache) Len() int {
+	c.mu.Lock()
+	n := len(c.entries)
+	c.mu.Unlock()
+	return n
+}
+
+// evictExpiredLocked removes entries at the back of the LRU older than c.idleTTL.
+// Caller must hold c.mu.
+func (c *Cache) evictExpiredLocked(now time.Time) []*Entry {
+	if c.idleTTL <= 0 {
+		return nil
+	}
+	var evicted []*Entry
+	for {
+		oldest := c.lru.Back()
+		if oldest == nil {
+			break
+		}
+		node := oldest.Value.(*cacheNode)
+		if now.Sub(node.lastUsed) <= c.idleTTL {
+			break
+		}
+		c.lru.Remove(oldest)
+		delete(c.entries, node.key)
+		evicted = append(evicted, node.entry)
+	}
+	return evicted
+}
+
+// EvictExpired sweeps any entries idle longer than idleTTL and closes their idle connections.
+func (c *Cache) EvictExpired() int {
+	c.mu.Lock()
+	evicted := c.evictExpiredLocked(time.Now())
+	c.mu.Unlock()
+	for _, old := range evicted {
+		old.closeIdle()
+	}
+	return len(evicted)
 }
 
 // Default returns the process-wide k8scache instance.
@@ -289,16 +344,16 @@ func ConfigKey(cfg *rest.Config) [32]byte {
 	}
 
 	// TLS config
-	writeStr(cfg.TLSClientConfig.ServerName)
-	writeStr(cfg.TLSClientConfig.CAFile)
-	writeStr(cfg.TLSClientConfig.CertFile)
-	writeStr(cfg.TLSClientConfig.KeyFile)
-	writeBool(cfg.TLSClientConfig.Insecure)
-	writeBytes(cfg.TLSClientConfig.CAData)
-	writeBytes(cfg.TLSClientConfig.CertData)
-	writeBytes(cfg.TLSClientConfig.KeyData)
-	writeUint64(uint64(len(cfg.TLSClientConfig.NextProtos)))
-	for _, p := range cfg.TLSClientConfig.NextProtos {
+	writeStr(cfg.ServerName)
+	writeStr(cfg.CAFile)
+	writeStr(cfg.CertFile)
+	writeStr(cfg.KeyFile)
+	writeBool(cfg.Insecure)
+	writeBytes(cfg.CAData)
+	writeBytes(cfg.CertData)
+	writeBytes(cfg.KeyData)
+	writeUint64(uint64(len(cfg.NextProtos)))
+	for _, p := range cfg.NextProtos {
 		writeStr(p)
 	}
 
@@ -343,11 +398,12 @@ func ConfigKey(cfg *rest.Config) [32]byte {
 
 	// Rate limits, timeout, compression, user-agent & content type
 	writeUint64(uint64(math.Float32bits(cfg.QPS)))
-	writeUint64(uint64(cfg.Burst))
-	writeUint64(uint64(cfg.Timeout))
+	var numBuf [24]byte
+	writeBytes(strconv.AppendInt(numBuf[:0], int64(cfg.Burst), 10))
+	writeBytes(strconv.AppendInt(numBuf[:0], int64(cfg.Timeout), 10))
 	writeBool(cfg.DisableCompression)
 	writeStr(cfg.UserAgent)
-	writeStr(cfg.ContentConfig.ContentType)
+	writeStr(cfg.ContentType)
 
 	var sum [32]byte
 	copy(sum[:], h.Sum(nil))
@@ -365,20 +421,26 @@ func (c *Cache) Get(cfg *rest.Config) (*Entry, error) {
 
 	key := ConfigKey(cfg)
 
+	now := time.Now()
 	c.mu.Lock()
 	if elem, ok := c.entries[key]; ok {
+		node := elem.Value.(*cacheNode)
+		node.lastUsed = now
 		c.lru.MoveToFront(elem)
-		entry := elem.Value.(*cacheNode).entry
+		entry := node.entry
 		c.mu.Unlock()
 		return entry, nil
 	}
 	c.mu.Unlock()
 
 	v, err, _ := c.sf.Do(string(key[:]), func() (any, error) {
+		now := time.Now()
 		c.mu.Lock()
 		if elem, ok := c.entries[key]; ok {
+			node := elem.Value.(*cacheNode)
+			node.lastUsed = now
 			c.lru.MoveToFront(elem)
-			entry := elem.Value.(*cacheNode).entry
+			entry := node.entry
 			c.mu.Unlock()
 			return entry, nil
 		}
@@ -389,15 +451,19 @@ func (c *Cache) Get(cfg *rest.Config) (*Entry, error) {
 			return nil, buildErr
 		}
 
+		now = time.Now()
 		var evicted []*Entry
 		c.mu.Lock()
 		if elem, ok := c.entries[key]; ok {
+			node := elem.Value.(*cacheNode)
+			node.lastUsed = now
 			c.lru.MoveToFront(elem)
-			existing := elem.Value.(*cacheNode).entry
+			existing := node.entry
 			c.mu.Unlock()
 			entry.closeIdle()
 			return existing, nil
 		}
+		evicted = append(evicted, c.evictExpiredLocked(now)...)
 		for c.lru.Len() >= maxCacheEntries {
 			oldest := c.lru.Back()
 			if oldest == nil {
@@ -408,7 +474,7 @@ func (c *Cache) Get(cfg *rest.Config) (*Entry, error) {
 			delete(c.entries, node.key)
 			evicted = append(evicted, node.entry)
 		}
-		elem := c.lru.PushFront(&cacheNode{key: key, entry: entry})
+		elem := c.lru.PushFront(&cacheNode{key: key, entry: entry, lastUsed: now})
 		c.entries[key] = elem
 		c.mu.Unlock()
 

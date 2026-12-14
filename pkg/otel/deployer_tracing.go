@@ -195,7 +195,7 @@ func (d *InstrumentedDeployer) GetResult(
 					attribute.String("sveltos.applicant", applicant),
 					attribute.String("sveltos.feature", featureID),
 					attribute.Bool("sveltos.cleanup", cleanup),
-					attribute.String("sveltos.result_status", res.ResultStatus.String()),
+					attribute.String("sveltos.result_status", res.String()),
 				),
 			)
 			waitSpan.End(trace.WithTimestamp(now))

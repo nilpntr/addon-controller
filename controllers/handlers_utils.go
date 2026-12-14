@@ -49,7 +49,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
-	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/controllers/chartmanager"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
@@ -64,6 +63,7 @@ import (
 	"github.com/projectsveltos/libsveltos/lib/patcher"
 	"github.com/projectsveltos/libsveltos/lib/pullmode"
 	"github.com/projectsveltos/libsveltos/lib/roles"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -1826,6 +1826,8 @@ func specHasLocalDeploymentType(clusterSummary *configv1beta1.ClusterSummary,
 				return true
 			}
 		}
+	case libsveltosv1beta1.FeatureHelm:
+		return false
 	}
 	return false
 }
@@ -1926,8 +1928,8 @@ func tryDirectUndeployFromClusterConfig(ctx context.Context, c client.Client,
 		return nil, false, nil
 	}
 
-	fs := getFeatureSummaryForFeatureID(clusterSummary, featureID)
-	if !directUndeployAllowed && (fs == nil || fs.Status != libsveltosv1beta1.FeatureStatusProvisioned) {
+	featSummary := getFeatureSummaryForFeatureID(clusterSummary, featureID)
+	if !directUndeployAllowed && (featSummary == nil || featSummary.Status != libsveltosv1beta1.FeatureStatusProvisioned) {
 		return nil, false, nil
 	}
 
@@ -2220,7 +2222,7 @@ func hasLocalDeployedResources(ctx context.Context, c client.Client,
 	if specHasLocalDeploymentType(clusterSummary, featureID) {
 		return true
 	}
-	prevLocal, _, found := getPrevDeployedResources(ctx, c, clusterSummary, profileRef, featureID)
+	prevLocal, _, found := getPrevDeployedResources(ctx, liveReaderFor(c), clusterSummary, profileRef, featureID)
 	if !found {
 		return true
 	}

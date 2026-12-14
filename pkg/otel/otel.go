@@ -179,10 +179,20 @@ func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) 
 
 	if cfg.OTLPEndpoint != "" {
 		grpcOpts := []otlptracegrpc.Option{
-			otlptracegrpc.WithEndpoint(cfg.OTLPEndpoint),
+			otlptracegrpc.WithTimeout(5 * time.Second),
+			otlptracegrpc.WithCompressor("gzip"),
 		}
-		if cfg.OTLPInsecure {
-			grpcOpts = append(grpcOpts, otlptracegrpc.WithInsecure())
+		lowerEndpoint := strings.ToLower(cfg.OTLPEndpoint)
+		if strings.HasPrefix(lowerEndpoint, "http://") || strings.HasPrefix(lowerEndpoint, "https://") {
+			grpcOpts = append(grpcOpts, otlptracegrpc.WithEndpointURL(cfg.OTLPEndpoint))
+			if strings.HasPrefix(lowerEndpoint, "http://") || cfg.OTLPInsecure {
+				grpcOpts = append(grpcOpts, otlptracegrpc.WithInsecure())
+			}
+		} else {
+			grpcOpts = append(grpcOpts, otlptracegrpc.WithEndpoint(cfg.OTLPEndpoint))
+			if cfg.OTLPInsecure {
+				grpcOpts = append(grpcOpts, otlptracegrpc.WithInsecure())
+			}
 		}
 		exp, expErr := otlptracegrpc.New(ctx, grpcOpts...)
 		if expErr != nil {
@@ -190,6 +200,7 @@ func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) 
 		}
 		opts = append(opts, sdktrace.WithBatcher(exp,
 			sdktrace.WithBatchTimeout(500*time.Millisecond),
+			sdktrace.WithExportTimeout(5*time.Second),
 			sdktrace.WithMaxExportBatchSize(2048),
 			sdktrace.WithMaxQueueSize(32768),
 		))

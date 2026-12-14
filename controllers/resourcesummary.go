@@ -35,7 +35,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
-	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
 	driftdetection "github.com/projectsveltos/addon-controller/pkg/drift-detection"
@@ -52,6 +51,7 @@ import (
 	pullmode "github.com/projectsveltos/libsveltos/lib/pullmode"
 	"github.com/projectsveltos/libsveltos/lib/randutils"
 	"github.com/projectsveltos/libsveltos/lib/sveltos_upgrade"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (

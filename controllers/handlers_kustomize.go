@@ -50,11 +50,10 @@ import (
 	"sigs.k8s.io/kustomize/kyaml/filesys"
 	"sigs.k8s.io/yaml"
 
-	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	"github.com/projectsveltos/addon-controller/lib/clusterops"
 	"github.com/projectsveltos/addon-controller/pkg/k8scache"
 	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
-	"github.com/projectsveltos/addon-controller/lib/clusterops"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
@@ -63,6 +62,7 @@ import (
 	"github.com/projectsveltos/libsveltos/lib/k8s_utils"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	"github.com/projectsveltos/libsveltos/lib/pullmode"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -371,13 +371,17 @@ func undeployKustomizeRefs(ctx context.Context, c client.Client,
 		return err
 	}
 
-	clusterSummary, err := configv1beta1.GetClusterSummary(ctx, c, clusterNamespace, applicant)
+	// Read ClusterSummary via liveReaderFor so an undeploy running milliseconds after a
+	// deploy finished never sees a stale informer cache missing Status.DeployedGVKs.
+	clusterSummary := &configv1beta1.ClusterSummary{}
+	err = liveReaderFor(c).Get(ctx, types.NamespacedName{Namespace: clusterNamespace, Name: applicant}, clusterSummary)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
 		return err
 	}
+	clusterSummary.SetGroupVersionKind(configv1beta1.GroupVersion.WithKind(configv1beta1.ClusterSummaryKind))
 
 	adminNamespace, adminName := getClusterSummaryAdmin(clusterSummary)
 	logger = logger.WithValues("cluster", fmt.Sprintf("%s/%s", clusterNamespace, clusterName))
@@ -1513,7 +1517,7 @@ func extractTarGz(src, dest string) error {
 				return fmt.Errorf("tar archive exceeded maximum extracted size (%d bytes)", maxTotalTarBytes)
 			}
 			limit := min(maxSize, remaining)
-			safeMode := (os.FileMode(header.Mode) & 0o644) | 0o600
+			safeMode := os.FileMode(header.Mode&0o644) | 0o600 //nolint:gosec // masked to 0o644 before cast
 			//nolint: gosec // OK
 			file, err := os.OpenFile(target, os.O_CREATE|os.O_RDWR|os.O_TRUNC, safeMode)
 			if err != nil {

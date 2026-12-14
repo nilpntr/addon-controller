@@ -235,6 +235,21 @@ func (d *FastDeployer) popLocked() *requestParams {
 	return nil
 }
 
+const (
+	// ForceRedeployOption, when set to true in deployer.Options.HandlerOptions,
+	// bypasses in-flight same-hash deduplication so drift-triggered or dry-run
+	// redeploys are always queued to run again after the current execution completes.
+	ForceRedeployOption = "fastdeployer.forceRedeploy"
+)
+
+func isForceRedeploy(o deployer.Options) bool {
+	if o.HandlerOptions == nil {
+		return false
+	}
+	v, _ := o.HandlerOptions[ForceRedeployOption].(bool)
+	return v
+}
+
 func (d *FastDeployer) Deploy(
 	_ context.Context,
 	clusterNamespace, clusterName, applicant, featureID string,
@@ -276,11 +291,12 @@ func (d *FastDeployer) Deploy(
 
 	// If currently in progress:
 	// - If the submitted configurationHash matches the in-progress request (and no dirty
-	//   update is already pending), deduplicate instead of forcing a redundant second run.
+	//   update is already pending, and ForceRedeployOption is not set), deduplicate instead
+	//   of forcing a redundant second run.
 	// - Otherwise store the latest requestParams in dirty so storeResult re-queues it
 	//   with the updated handler/options once the current execution finishes.
 	if running, ok := d.inProgress[key]; ok {
-		if _, hasDirty := d.dirty[key]; !hasDirty && sameConfigHash(running.handlerOptions, o) {
+		if _, hasDirty := d.dirty[key]; !hasDirty && !isForceRedeploy(o) && sameConfigHash(running.handlerOptions, o) {
 			return nil
 		}
 		delete(d.results, key)

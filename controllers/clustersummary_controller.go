@@ -53,12 +53,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
-	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
-	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	"github.com/projectsveltos/addon-controller/controllers/chartmanager"
 	"github.com/projectsveltos/addon-controller/controllers/dependencymanager"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	"github.com/projectsveltos/addon-controller/pkg/scope"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
@@ -70,6 +69,7 @@ import (
 	"github.com/projectsveltos/libsveltos/lib/pullmode"
 	libsveltosset "github.com/projectsveltos/libsveltos/lib/set"
 	"github.com/projectsveltos/libsveltos/lib/sharding"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -276,6 +276,7 @@ func (r *ClusterSummaryReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if managementClusterAPIReader != nil && r.isStaleRV(req.NamespacedName, clusterSummary.ResourceVersion) {
 		fresh := &configv1beta1.ClusterSummary{}
 		if freshErr := managementClusterAPIReader.Get(ctx, req.NamespacedName, fresh); freshErr == nil {
+			fresh.TypeMeta = clusterSummary.TypeMeta
 			clusterSummary = fresh
 		} else if apierrors.IsNotFound(freshErr) {
 			r.clearWrittenRV(req.NamespacedName)

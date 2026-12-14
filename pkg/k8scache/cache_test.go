@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/flowcontrol"
@@ -128,5 +129,35 @@ func TestNilConfigAndUncacheableRateLimiter(t *testing.T) {
 	ic.CloseIdleConnections()
 	if got := base.closed.Load(); got != 1 {
 		t.Fatalf("expected underlying CloseIdleConnections to be called once, got %d", got)
+	}
+}
+
+func TestIdleTTLEvictionForRotatedTokens(t *testing.T) {
+	c := k8scache.NewCache()
+	c.SetIdleTTL(30 * time.Millisecond)
+
+	oldCfg := &rest.Config{Host: "https://127.0.0.1:6443", BearerToken: "tok-old"}
+	activeCfg := &rest.Config{Host: "https://127.0.0.1:6443", BearerToken: "tok-active"}
+
+	if _, err := c.Get(oldCfg); err != nil {
+		t.Fatalf("Get oldCfg: %v", err)
+	}
+	time.Sleep(45 * time.Millisecond)
+
+	// Touch activeCfg after oldCfg has gone idle; inserting activeCfg should sweep oldCfg.
+	if _, err := c.Get(activeCfg); err != nil {
+		t.Fatalf("Get activeCfg: %v", err)
+	}
+	if got := c.Len(); got != 1 {
+		t.Fatalf("expected oldCfg to be evicted on idle TTL, leaving 1 entry, got %d", got)
+	}
+
+	// Explicit EvictExpired after activeCfg goes idle should sweep it to 0.
+	time.Sleep(45 * time.Millisecond)
+	if evicted := c.EvictExpired(); evicted != 1 {
+		t.Fatalf("expected EvictExpired to remove 1 entry, got %d", evicted)
+	}
+	if got := c.Len(); got != 0 {
+		t.Fatalf("expected empty cache after EvictExpired, got %d", got)
 	}
 }

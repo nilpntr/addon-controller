@@ -65,7 +65,7 @@ func SetManagementClusterAccess(c client.Client, config *rest.Config, dc *discov
 // functions managing the groups is used.
 func SetManagementClusterAPIReader(reader client.Reader) {
 	managementClusterAPIReader = reader
-	clusterops.SetClusterConfigurationAPIReader(reader)
+	clusterops.SetClusterConfigurationAPIReader(managementClusterClient, reader)
 	resetDriftDetectionAssigner()
 }
 

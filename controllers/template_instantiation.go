@@ -33,13 +33,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
-	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
 	"github.com/projectsveltos/libsveltos/lib/funcmap"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 type currentClusterObjects struct {
@@ -426,7 +426,7 @@ func instantiateTemplateValues(ctx context.Context, config *rest.Config, c clien
 		return values, nil
 	}
 
-	ctx, span := sveltosotel.StartSpan(ctx, "template.render",
+	_, span := sveltosotel.StartSpan(ctx, "template.render",
 		attribute.Int("template.len", len(values)))
 	defer func() { sveltosotel.EndSpan(span, retErr) }()
 

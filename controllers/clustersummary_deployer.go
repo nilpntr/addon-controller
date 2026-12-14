@@ -29,11 +29,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"go.opentelemetry.io/otel/attribute"
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
-	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	"github.com/projectsveltos/addon-controller/controllers/chartmanager"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
+	"github.com/projectsveltos/addon-controller/pkg/fastdeployer"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	"github.com/projectsveltos/addon-controller/pkg/scope"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
@@ -42,6 +42,7 @@ import (
 	"github.com/projectsveltos/libsveltos/lib/eventreasons"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	"github.com/projectsveltos/libsveltos/lib/pullmode"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -271,6 +272,9 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 		options.HandlerOptions[driftDetectionInMgtmCluster] = annotationValueOk
 	}
 	options.HandlerOptions[configurationHash] = currentHash
+	if clusterSummaryScope.IsContinuousWithDriftDetection() || clusterSummaryScope.IsDryRunSync() {
+		options.HandlerOptions[fastdeployer.ForceRedeployOption] = true
+	}
 	logger.V(logs.LogDebug).Info("queueing request to deploy")
 	if err := r.Deployer.Deploy(ctx, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 		clusterSummary.Name, string(f.id), clusterSummary.Spec.ClusterType, false,
@@ -470,6 +474,9 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeatureInPullMode(ctx context
 		options.HandlerOptions[driftDetectionInMgtmCluster] = "management"
 	}
 	options.HandlerOptions[configurationHash] = currentHash
+	if clusterSummaryScope.IsContinuousWithDriftDetection() || clusterSummaryScope.IsDryRunSync() {
+		options.HandlerOptions[fastdeployer.ForceRedeployOption] = true
+	}
 
 	logger.V(logs.LogDebug).Info("queueing request to deploy")
 	if err := r.Deployer.Deploy(ctx, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
@@ -734,7 +741,7 @@ func (r *ClusterSummaryReconciler) processUndeployResultInPullMode(ctx context.C
 	clusterSummary := clusterSummaryScope.ClusterSummary
 
 	agentStatus, err := pullmode.GetRemoveStatus(ctx, r.Client, clusterSummary.Spec.ClusterNamespace,
-		clusterSummary.Spec.ClusterName, clusterSummary.Kind, clusterSummary.Name, string(f.id), logger)
+		clusterSummary.Spec.ClusterName, configv1beta1.ClusterSummaryKind, clusterSummary.Name, string(f.id), logger)
 	if err != nil {
 		if apierrors.IsNotFound(err) && r.isFeatureWaitingForAgentRemoval(clusterSummaryScope, f.id) {
 			// Status is set to FeatureStatusAgentRemoving only once GetRemoveStatus returns the status
@@ -829,7 +836,7 @@ func (r *ClusterSummaryReconciler) proceesAgentDeploymentStatus(ctx context.Cont
 	clusterSummary := clusterSummaryScope.ClusterSummary
 
 	status, err := pullmode.GetDeploymentStatus(ctx, r.Client, clusterSummary.Spec.ClusterNamespace,
-		clusterSummary.Spec.ClusterName, clusterSummary.Kind, clusterSummary.Name, string(f.id), logger)
+		clusterSummary.Spec.ClusterName, configv1beta1.ClusterSummaryKind, clusterSummary.Name, string(f.id), logger)
 
 	if status != nil {
 		// Some GVK might have been deployed to the management cluster. Always append
@@ -870,7 +877,7 @@ func (r *ClusterSummaryReconciler) proceesAgentDeploymentStatus(ctx context.Cont
 		}
 		if pullmode.IsActionNotSetToDeploy(err) {
 			_ = pullmode.TerminateDeploymentTracking(ctx, r.Client, clusterSummary.Spec.ClusterNamespace,
-				clusterSummary.Spec.ClusterName, clusterSummary.Kind, clusterSummary.Name, string(f.id), logger)
+				clusterSummary.Spec.ClusterName, configv1beta1.ClusterSummaryKind, clusterSummary.Name, string(f.id), logger)
 		} else {
 			errorMsg := err.Error()
 			clusterSummaryScope.SetFailureMessage(f.id, &errorMsg)
