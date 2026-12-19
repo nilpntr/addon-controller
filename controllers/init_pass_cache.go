@@ -28,20 +28,15 @@ import (
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 )
 
-// While the init container computes the hashes of a ClusterSummary, the same management cluster
-// objects (the Cluster, the ConfigMaps and Secrets referenced by valuesFrom, the templateResourceRefs
-// resources) are read over and over: once per chart, and again by every helper that needs them.
-// initPassCache memoizes those reads for the duration of one ClusterSummary, so each object is
-// fetched once. It is only ever put in a context by the init container (see withInitPassCache),
-// so the reconcilers are not affected.
-//
-// An initPassCache is not safe for concurrent use: it belongs to the single goroutine processing
-// one ClusterSummary. It is dropped with its context, so memory is bounded by the number of
-// ClusterSummary instances processed at the same time, not by the total number.
+// initPassCache memoizes management-cluster reads (the Cluster, CAPI infrastructure/control-plane
+// objects, ConfigMaps/Secrets referenced by valuesFrom, and templateResourceRefs) for the duration
+// of one reconcile/deploy/init pass on a ClusterSummary. Access is synchronized via mu so concurrent
+// helpers within the same pass share it safely, and the cache is dropped with its context.
 type initPassCache struct {
 	mu                sync.Mutex
 	objects           map[string]client.Object
 	templateResources map[string]map[string]*unstructured.Unstructured
+	clusterObjects    map[string]*currentClusterObjects
 }
 
 type initPassCacheContextKey struct{}
@@ -51,6 +46,7 @@ func withInitPassCache(ctx context.Context) context.Context {
 	cache := &initPassCache{
 		objects:           make(map[string]client.Object),
 		templateResources: make(map[string]map[string]*unstructured.Unstructured),
+		clusterObjects:    make(map[string]*currentClusterObjects),
 	}
 	return context.WithValue(ctx, initPassCacheContextKey{}, cache)
 }

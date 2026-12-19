@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -55,6 +56,7 @@ import (
 	"helm.sh/helm/v4/pkg/chart/common"
 	chartloader "helm.sh/helm/v4/pkg/chart/loader"
 	chart "helm.sh/helm/v4/pkg/chart/v2"
+	chartutil "helm.sh/helm/v4/pkg/chart/v2/util"
 	"helm.sh/helm/v4/pkg/cli"
 	"helm.sh/helm/v4/pkg/downloader"
 	"helm.sh/helm/v4/pkg/getter"
@@ -73,6 +75,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/client-go/dynamic"
@@ -155,6 +158,10 @@ func deployHelmCharts(ctx context.Context, c client.Client,
 		attribute.String("sveltos.cluster", clusterNamespace+"/"+clusterName),
 		attribute.String("sveltos.applicant", applicant))
 	defer func() { sveltosotel.EndSpan(span, retErr) }()
+
+	if getInitPassCache(ctx) == nil {
+		ctx = withInitPassCache(ctx)
+	}
 
 	// Get ClusterSummary that requested this
 	clusterSummary, remoteClient, err := getClusterSummaryAndClusterClient(ctx, clusterNamespace, applicant, c, logger)
@@ -1906,15 +1913,12 @@ func deployHelmChart(ctx context.Context, dCtx *deploymentContext,
 	kubeconfig string, registryOptions *registryClientOptions, logger logr.Logger,
 ) (*releaseInfo, *configv1beta1.ReleaseReport, error) {
 
-	// Reuse one Helm action.Configuration across getReleaseInfo + install/upgrade/uninstall/tests
-	// for this chart invocation, avoiding duplicate KubeClient + RegistryClient initialization.
+	// Lazily initialize and reuse one Helm action.Configuration across getReleaseInfo +
+	// install/upgrade/uninstall/tests for this chart invocation. When getReleaseInfo hits
+	// the metadata-only Secret RV cache and no action is required, actionConfigInit (and its
+	// discovery/IsReachable setup) is skipped altogether.
 	enableCache := getEnableClientCacheValue(instantiatedChart.Options)
-	sharedActionCfg, initErr := actionConfigInit(ctx, instantiatedChart.ReleaseNamespace,
-		kubeconfig, registryOptions, enableCache)
-	if initErr != nil {
-		return nil, nil, initErr
-	}
-	ctx = withActionConfig(ctx, instantiatedChart.ReleaseNamespace, enableCache, registryOptions, sharedActionCfg)
+	ctx = withLazyActionConfig(ctx, instantiatedChart.ReleaseNamespace, kubeconfig, enableCache, registryOptions)
 
 	currentRelease, err := getReleaseInfo(ctx, instantiatedChart.ReleaseName,
 		instantiatedChart.ReleaseNamespace, kubeconfig, registryOptions,
@@ -3191,32 +3195,42 @@ func newRegistryClientWithTLS(certFile, keyFile, caFile string, insecureSkipTLSv
 type contextKeyActionConfig struct{}
 
 type cachedActionConfig struct {
+	mu                sync.Mutex
 	namespace         string
+	kubeconfig        string
 	enableClientCache bool
 	registryOptions   *registryClientOptions
 	cfg               *action.Configuration
 }
 
-func withActionConfig(ctx context.Context, namespace string, enableClientCache bool,
-	registryOptions *registryClientOptions, cfg *action.Configuration) context.Context {
+func withLazyActionConfig(ctx context.Context, namespace, kubeconfig string, enableClientCache bool,
+	registryOptions *registryClientOptions) context.Context {
 
 	return context.WithValue(ctx, contextKeyActionConfig{}, &cachedActionConfig{
 		namespace:         namespace,
+		kubeconfig:        kubeconfig,
 		enableClientCache: enableClientCache,
 		registryOptions:   registryOptions,
-		cfg:               cfg,
 	})
 }
 
 func actionConfigInit(ctx context.Context, namespace, kubeconfig string, registryOptions *registryClientOptions,
 	enableClientCache bool) (res *action.Configuration, retErr error) {
+	var slot *cachedActionConfig
 	if cached, ok := ctx.Value(contextKeyActionConfig{}).(*cachedActionConfig); ok &&
 		cached != nil &&
 		cached.namespace == namespace &&
+		cached.kubeconfig == kubeconfig &&
 		cached.enableClientCache == enableClientCache &&
-		cached.registryOptions == registryOptions &&
-		cached.cfg != nil {
-		return cached.cfg, nil
+		cached.registryOptions == registryOptions {
+		cached.mu.Lock()
+		if cached.cfg != nil {
+			cfg := cached.cfg
+			cached.mu.Unlock()
+			return cfg, nil
+		}
+		cached.mu.Unlock()
+		slot = cached
 	}
 
 	ctx, span := sveltosotel.StartSpan(ctx, "helm.action_config_init",
@@ -3250,6 +3264,16 @@ func actionConfigInit(ctx context.Context, namespace, kubeconfig string, registr
 	}
 
 	actionConfig.RegistryClient = registryClient
+
+	if slot != nil {
+		slot.mu.Lock()
+		if slot.cfg == nil {
+			slot.cfg = actionConfig
+		} else {
+			actionConfig = slot.cfg
+		}
+		slot.mu.Unlock()
+	}
 
 	return actionConfig, nil
 }
@@ -3289,15 +3313,243 @@ func getCurrentRelease(ctx context.Context, releaseName, releaseNamespace, kubec
 	return rel, nil
 }
 
+const maxCachedHelmReleaseInfos = 2048
+
+var helmSecretsGVR = schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+
+type helmReleaseScopeKey struct {
+	clusterID   [32]byte
+	namespace   string
+	releaseName string
+}
+
+type helmReleaseCacheKey struct {
+	clusterID   [32]byte
+	namespace   string
+	releaseName string
+	secretName  string
+	secretUID   string
+	secretRV    string
+}
+
+type helmReleaseLRUEntry struct {
+	key   helmReleaseCacheKey
+	scope helmReleaseScopeKey
+	info  *releaseInfo
+}
+
+var (
+	helmReleaseCacheMu     sync.Mutex
+	helmReleaseCache       = make(map[helmReleaseCacheKey]*list.Element)
+	helmReleaseLatestScope = make(map[helmReleaseScopeKey]helmReleaseCacheKey)
+	helmReleaseCacheLRU    = list.New()
+)
+
+func deepCopyHelmAny(v interface{}) interface{} {
+	switch tv := v.(type) {
+	case map[string]interface{}:
+		return deepCopyHelmMap(tv)
+	case []interface{}:
+		if tv == nil {
+			return nil
+		}
+		cp := make([]interface{}, len(tv))
+		for i := range tv {
+			cp[i] = deepCopyHelmAny(tv[i])
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+func deepCopyHelmMap(m map[string]interface{}) map[string]interface{} {
+	if m == nil {
+		return nil
+	}
+	cp := make(map[string]interface{}, len(m))
+	for k, v := range m {
+		cp[k] = deepCopyHelmAny(v)
+	}
+	return cp
+}
+
+func cloneReleaseInfo(src *releaseInfo) *releaseInfo {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.ReleaseLabels != nil {
+		cp.ReleaseLabels = make(map[string]string, len(src.ReleaseLabels))
+		for k, v := range src.ReleaseLabels {
+			cp.ReleaseLabels[k] = v
+		}
+	}
+	cp.Values = deepCopyHelmMap(src.Values)
+	cp.FullValues = deepCopyHelmMap(src.FullValues)
+	if src.applyHash != nil {
+		cp.applyHash = append([]byte(nil), src.applyHash...)
+	}
+	return &cp
+}
+
+func lookupCachedHelmReleaseInfo(key helmReleaseCacheKey) (*releaseInfo, bool) {
+	helmReleaseCacheMu.Lock()
+	var cached *releaseInfo
+	if elem, ok := helmReleaseCache[key]; ok {
+		helmReleaseCacheLRU.MoveToFront(elem)
+		cached = elem.Value.(*helmReleaseLRUEntry).info
+	}
+	helmReleaseCacheMu.Unlock()
+	if cached == nil {
+		return nil, false
+	}
+	// cached is immutable once stored; deep-copy outside the mutex to avoid contention.
+	return cloneReleaseInfo(cached), true
+}
+
+func storeCachedHelmReleaseInfo(key helmReleaseCacheKey, info *releaseInfo) {
+	if info == nil {
+		return
+	}
+	cp := cloneReleaseInfo(info)
+	scope := helmReleaseScopeKey{
+		clusterID:   key.clusterID,
+		namespace:   key.namespace,
+		releaseName: key.releaseName,
+	}
+	helmReleaseCacheMu.Lock()
+	defer helmReleaseCacheMu.Unlock()
+	if prevKey, hasPrev := helmReleaseLatestScope[scope]; hasPrev && prevKey != key {
+		if prevElem, ok := helmReleaseCache[prevKey]; ok {
+			helmReleaseCacheLRU.Remove(prevElem)
+			delete(helmReleaseCache, prevKey)
+		}
+	}
+	if elem, ok := helmReleaseCache[key]; ok {
+		elem.Value.(*helmReleaseLRUEntry).info = cp
+		helmReleaseCacheLRU.MoveToFront(elem)
+		helmReleaseLatestScope[scope] = key
+		return
+	}
+	for helmReleaseCacheLRU.Len() >= maxCachedHelmReleaseInfos {
+		oldest := helmReleaseCacheLRU.Back()
+		if oldest == nil {
+			break
+		}
+		helmReleaseCacheLRU.Remove(oldest)
+		oldEntry := oldest.Value.(*helmReleaseLRUEntry)
+		delete(helmReleaseCache, oldEntry.key)
+		if cur, ok := helmReleaseLatestScope[oldEntry.scope]; ok && cur == oldEntry.key {
+			delete(helmReleaseLatestScope, oldEntry.scope)
+		}
+	}
+	elem := helmReleaseCacheLRU.PushFront(&helmReleaseLRUEntry{key: key, scope: scope, info: cp})
+	helmReleaseCache[key] = elem
+	helmReleaseLatestScope[scope] = key
+}
+
+func resetHelmReleaseInfoCache() {
+	helmReleaseCacheMu.Lock()
+	clear(helmReleaseCache)
+	clear(helmReleaseLatestScope)
+	helmReleaseCacheLRU.Init()
+	helmReleaseCacheMu.Unlock()
+}
+
+// latestHelmReleaseSecretMeta issues a lightweight PartialObjectMetadata list of Helm
+// release Secrets for (namespace, releaseName) so getReleaseInfo can avoid downloading
+// and base64+gzip+JSON-decoding every stored release revision when the latest Secret's
+// ResourceVersion has not changed.
+func latestHelmReleaseSecretMeta(ctx context.Context, entry *k8scache.Entry,
+	releaseNamespace, releaseName string) (latest *metav1.PartialObjectMetadata, latestVer int, ok bool, notFound bool) {
+
+	if entry == nil || entry.Metadata == nil || releaseNamespace == "" || releaseName == "" {
+		return nil, 0, false, false
+	}
+	if err := chartutil.ValidateReleaseName(releaseName); err != nil {
+		return nil, 0, false, false
+	}
+	selector := labels.SelectorFromSet(labels.Set{
+		"owner": "helm",
+		"name":  releaseName,
+	}).String()
+	list, err := entry.Metadata.Resource(helmSecretsGVR).Namespace(releaseNamespace).List(ctx, metav1.ListOptions{
+		LabelSelector: selector,
+	})
+	if err != nil {
+		return nil, 0, false, false
+	}
+	if len(list.Items) == 0 {
+		return nil, 0, false, true
+	}
+
+	var bestIdx = -1
+	bestVer := -1
+	seenVersions := make(map[int]struct{}, len(list.Items))
+	for i := range list.Items {
+		item := &list.Items[i]
+		verStr := item.Labels["version"]
+		ver, convErr := strconv.Atoi(verStr)
+		if convErr != nil || ver <= 0 || item.ResourceVersion == "" || item.UID == "" {
+			return nil, 0, false, false
+		}
+		if _, dup := seenVersions[ver]; dup {
+			return nil, 0, false, false
+		}
+		seenVersions[ver] = struct{}{}
+		if ver > bestVer {
+			bestVer = ver
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		return nil, 0, false, false
+	}
+	return &list.Items[bestIdx], bestVer, true, false
+}
+
 func getReleaseInfo(ctx context.Context, releaseName, releaseNamespace, kubeconfig string,
 	registryOptions *registryClientOptions, enableClientCache bool) (*releaseInfo, error) {
+
+	var cacheKey helmReleaseCacheKey
+	var expectedVersion int
+	var canCache bool
+
+	if restCfg := restConfigFromContext(ctx); restCfg != nil {
+		if entry, err := k8scache.Default().Get(restCfg); err == nil {
+			latest, latestVer, ok, notFound := latestHelmReleaseSecretMeta(ctx, entry, releaseNamespace, releaseName)
+			if notFound {
+				return nil, driver.ErrReleaseNotFound
+			}
+			if ok {
+				cacheKey = helmReleaseCacheKey{
+					clusterID:   entry.Identity,
+					namespace:   releaseNamespace,
+					releaseName: releaseName,
+					secretName:  latest.Name,
+					secretUID:   string(latest.UID),
+					secretRV:    latest.ResourceVersion,
+				}
+				if cached, hit := lookupCachedHelmReleaseInfo(cacheKey); hit {
+					return cached, nil
+				}
+				expectedVersion = latestVer
+				canCache = true
+			}
+		}
+	}
 
 	currentRelease, err := getCurrentRelease(ctx, releaseName, releaseNamespace, kubeconfig, registryOptions, enableClientCache)
 	if err != nil {
 		return nil, err
 	}
 
-	return releaseToReleaseInfo(currentRelease), nil
+	info := releaseToReleaseInfo(currentRelease)
+	if canCache && currentRelease != nil && currentRelease.Version == expectedVersion {
+		storeCachedHelmReleaseInfo(cacheKey, info)
+	}
+	return info, nil
 }
 
 func releaseToReleaseInfo(currentRelease *releasev1.Release) *releaseInfo {

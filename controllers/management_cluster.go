@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"reflect"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -69,12 +70,29 @@ func SetManagementClusterAPIReader(reader client.Reader) {
 	resetDriftDetectionAssigner()
 }
 
+func sameMgmtClient(a, b client.Client) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() {
+		return false
+	}
+	if va.Kind() == reflect.Pointer {
+		return va.Pointer() == vb.Pointer()
+	}
+	if va.Type().Comparable() {
+		return a == b
+	}
+	return false
+}
+
 // liveReaderFor returns the non-cached managementClusterAPIReader when c is the
 // process-wide managementClusterClient (so conflict retries and linearizable reads
 // bypass stale informer caches in production), while falling back to c itself when
 // callers pass an isolated or fake client in unit tests.
 func liveReaderFor(c client.Client) client.Reader {
-	if managementClusterAPIReader != nil && c == managementClusterClient {
+	if managementClusterAPIReader != nil && sameMgmtClient(c, managementClusterClient) {
 		return managementClusterAPIReader
 	}
 	return c

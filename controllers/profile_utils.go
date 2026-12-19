@@ -465,6 +465,7 @@ func createClusterConfiguration(ctx context.Context, c client.Client,
 
 	err := c.Create(ctx, clusterConfiguration)
 	if err == nil {
+		clusterops.RecordClusterConfiguration(c, clusterConfiguration)
 		return clusterConfiguration, nil
 	}
 
@@ -1942,23 +1943,85 @@ func reconcileDeleteCommon(ctx context.Context, c client.Client, profileScope *s
 	return nil
 }
 
+// allClusterConfigurationsExist reports whether every matching cluster already has a
+// ClusterConfiguration present in the informer cache (and not recently cleaned/deleted),
+// making it safe to overlap ClusterSummary updates with ClusterConfiguration bookkeeping
+// without risking a cold-cluster 404 NotFound in workers.
+func allClusterConfigurationsExist(ctx context.Context, c client.Client, refs []corev1.ObjectReference) bool {
+	for i := range refs {
+		ccName := getClusterConfigurationName(refs[i].Name, clusterproxy.GetClusterType(&refs[i]))
+		if wasClusterConfigurationRecentlyCleaned(refs[i].Namespace, ccName) {
+			return false
+		}
+		if _, err := getClusterConfiguration(ctx, c, refs[i].Namespace, ccName); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 func reconcileNormalCommon(ctx context.Context, c client.Client, profileScope *scope.ProfileScope,
 	logger logr.Logger) error {
 
-	// For each matching Sveltos/Cluster, create/update corresponding ClusterConfiguration
-	if err := updateClusterConfigurations(ctx, c, profileScope); err != nil {
-		logger.V(logs.LogInfo).Error(err, "failed to update ClusterConfigurations")
-		return err
-	}
-	// For each matching Sveltos/Cluster, create or delete corresponding ClusterReport if needed
-	if err := updateClusterReports(ctx, c, profileScope); err != nil {
-		logger.V(logs.LogInfo).Error(err, "failed to update ClusterReports")
-		return err
-	}
-	// For each matching Sveltos/Cluster, create/update corresponding ClusterSummary
-	if err := updateClusterSummaries(ctx, c, profileScope); err != nil {
-		logger.V(logs.LogInfo).Error(err, "failed to update ClusterSummaries")
-		return err
+	// Overlap ClusterSummary creation/updates with ClusterConfiguration + ClusterReport
+	// bookkeeping on multi-cluster non-DryRun profiles when all matching clusters already
+	// have an existing ClusterConfiguration (so workers can never race ahead of initial
+	// ClusterConfiguration/ClusterReport creation and hit 404 NotFound).
+	refs := profileScope.GetStatus().MatchingClusterRefs
+	if len(refs) > 1 &&
+		profileScope.GetSpec().SyncMode != configv1beta1.SyncModeDryRun &&
+		allClusterConfigurationsExist(ctx, c, refs) {
+		var (
+			wg           sync.WaitGroup
+			ccErr, csErr error
+			reportErr    error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := updateClusterConfigurations(ctx, c, profileScope); err != nil {
+				logger.V(logs.LogInfo).Error(err, "failed to update ClusterConfigurations")
+				ccErr = err
+				return
+			}
+			if err := updateClusterReports(ctx, c, profileScope); err != nil {
+				logger.V(logs.LogInfo).Error(err, "failed to update ClusterReports")
+				reportErr = err
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := updateClusterSummaries(ctx, c, profileScope); err != nil {
+				logger.V(logs.LogInfo).Error(err, "failed to update ClusterSummaries")
+				csErr = err
+			}
+		}()
+		wg.Wait()
+		if ccErr != nil {
+			return ccErr
+		}
+		if reportErr != nil {
+			return reportErr
+		}
+		if csErr != nil {
+			return csErr
+		}
+	} else {
+		// For each matching Sveltos/Cluster, create/update corresponding ClusterConfiguration
+		if err := updateClusterConfigurations(ctx, c, profileScope); err != nil {
+			logger.V(logs.LogInfo).Error(err, "failed to update ClusterConfigurations")
+			return err
+		}
+		// For each matching Sveltos/Cluster, create or delete corresponding ClusterReport if needed
+		if err := updateClusterReports(ctx, c, profileScope); err != nil {
+			logger.V(logs.LogInfo).Error(err, "failed to update ClusterReports")
+			return err
+		}
+		// For each matching Sveltos/Cluster, create/update corresponding ClusterSummary
+		if err := updateClusterSummaries(ctx, c, profileScope); err != nil {
+			logger.V(logs.LogInfo).Error(err, "failed to update ClusterSummaries")
+			return err
+		}
 	}
 
 	// For Sveltos/Cluster not matching, deletes corresponding ClusterSummary

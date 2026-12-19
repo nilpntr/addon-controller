@@ -17,6 +17,9 @@ limitations under the License.
 package controllers
 
 import (
+	"context"
+
+	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
@@ -28,4 +31,20 @@ type deploymentContext struct {
 	clusterSummary *configv1beta1.ClusterSummary
 	clusterObjects *currentClusterObjects
 	mgmtResources  map[string]*unstructured.Unstructured
+}
+
+// getClusterObjects lazily loads clusterObjects on first demand so non-template
+// resource deployments avoid unnecessary management-cluster CAPI infra/control-plane GETs.
+func (d *deploymentContext) getClusterObjects(ctx context.Context, logger logr.Logger) (*currentClusterObjects, error) {
+	if d.clusterObjects != nil {
+		return d.clusterObjects, nil
+	}
+	objs, err := fetchClusterObjects(ctx, getManagementClusterConfig(), getManagementClusterClient(),
+		d.clusterSummary.Spec.ClusterNamespace, d.clusterSummary.Spec.ClusterName,
+		d.clusterSummary.Spec.ClusterType, logger)
+	if err != nil {
+		return nil, err
+	}
+	d.clusterObjects = objs
+	return objs, nil
 }

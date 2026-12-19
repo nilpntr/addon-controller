@@ -56,6 +56,10 @@ func deployResources(ctx context.Context, c client.Client,
 		attribute.String("sveltos.applicant", applicant))
 	defer func() { sveltosotel.EndSpan(span, retErr) }()
 
+	if getInitPassCache(ctx) == nil {
+		ctx = withInitPassCache(ctx)
+	}
+
 	// Get ClusterSummary that requested this
 	clusterSummary, err := getClusterSummaryToDeploy(ctx, clusterNamespace, applicant, c, logger)
 	if err != nil {

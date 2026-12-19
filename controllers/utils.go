@@ -245,7 +245,12 @@ func isNamespacedWithEntry(ctx context.Context, r *unstructured.Unstructured, cl
 	}
 
 	// 1. Initial Attempt
-	mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	var mapping *meta.RESTMapping
+	if useCacheEntry {
+		mapping, err = cacheEntry.RESTMapping(gvk, false)
+	} else {
+		mapping, err = mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	}
 	if err == nil && mapping != nil {
 		return mapping.Scope.Name() == meta.RESTScopeNameNamespace, nil
 	}
@@ -274,7 +279,11 @@ func isNamespacedWithEntry(ctx context.Context, r *unstructured.Unstructured, cl
 		}
 
 		// Try again after the reset
-		mapping, err = mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		if useCacheEntry {
+			mapping, err = cacheEntry.RESTMapping(gvk, false)
+		} else {
+			mapping, err = mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		}
 		if err == nil && mapping != nil {
 			return mapping.Scope.Name() == meta.RESTScopeNameNamespace, nil
 		}

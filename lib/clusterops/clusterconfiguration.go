@@ -19,9 +19,11 @@ package clusterops
 import (
 	"context"
 	"hash/fnv"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -35,9 +37,29 @@ import (
 )
 
 const (
-	ccLockShards = 256
-	maxCCCache   = 1024
+	ccLockShards           = 256
+	maxCCCache             = 1024
+	maxPendingCCBatches    = 1024
+	ccTimestampFlushDelay  = 500 * time.Millisecond
+	ccTimestampFlushTimout = 10 * time.Second
 )
+
+type ccFeatureKey struct {
+	profileKind string
+	profileName string
+	featureID   libsveltosv1beta1.FeatureID
+}
+
+type ccTimestampUpdate struct {
+	policyDeployed []configv1beta1.DeployedResource
+	chartDeployed  []configv1beta1.Chart
+}
+
+type ccPendingBatch struct {
+	c       client.Client
+	timer   *time.Timer
+	updates map[ccFeatureKey]ccTimestampUpdate
+}
 
 var (
 	ccLocks       [ccLockShards]sync.Mutex
@@ -47,6 +69,9 @@ var (
 
 	ccCacheMu sync.RWMutex
 	ccCache   = make(map[types.NamespacedName]*configv1beta1.ClusterConfiguration)
+
+	ccRefreshMu      sync.Mutex
+	ccPendingBatches = make(map[types.NamespacedName]*ccPendingBatch)
 )
 
 // SetClusterConfigurationAPIReader registers an uncached API reader used on conflict
@@ -60,6 +85,31 @@ func SetClusterConfigurationAPIReader(mgmtClient client.Client, r client.Reader)
 	ccCacheMu.Lock()
 	clear(ccCache)
 	ccCacheMu.Unlock()
+	ccRefreshMu.Lock()
+	for _, b := range ccPendingBatches {
+		if b.timer != nil {
+			b.timer.Stop()
+		}
+	}
+	clear(ccPendingBatches)
+	ccRefreshMu.Unlock()
+}
+
+func sameClient(a, b client.Client) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() {
+		return false
+	}
+	if va.Kind() == reflect.Pointer {
+		return va.Pointer() == vb.Pointer()
+	}
+	if va.Type().Comparable() {
+		return a == b
+	}
+	return false
 }
 
 func getCCAPIReaderFor(c client.Client) client.Reader {
@@ -67,7 +117,7 @@ func getCCAPIReaderFor(c client.Client) client.Reader {
 	r := ccAPIReader
 	mc := ccMgmtClient
 	ccAPIReaderMu.RUnlock()
-	if r != nil && (mc == nil || c == mc) {
+	if r != nil && (mc == nil || sameClient(c, mc)) {
 		return r
 	}
 	return nil
@@ -89,10 +139,19 @@ func RecordClusterConfiguration(c client.Client, cc *configv1beta1.ClusterConfig
 		return
 	}
 	key := types.NamespacedName{Namespace: cc.Namespace, Name: cc.Name}
+	newRV := parseCCRV(cc.ResourceVersion)
+	ccCacheMu.RLock()
+	if existing, ok := ccCache[key]; ok && existing.UID == cc.UID &&
+		parseCCRV(existing.ResourceVersion) >= newRV {
+		ccCacheMu.RUnlock()
+		return
+	}
+	ccCacheMu.RUnlock()
+
 	cp := cc.DeepCopy()
 	ccCacheMu.Lock()
 	if existing, ok := ccCache[key]; ok && existing.UID == cp.UID &&
-		parseCCRV(existing.ResourceVersion) > parseCCRV(cp.ResourceVersion) {
+		parseCCRV(existing.ResourceVersion) >= newRV {
 		ccCacheMu.Unlock()
 		return
 	}
@@ -104,28 +163,266 @@ func RecordClusterConfiguration(c client.Client, cc *configv1beta1.ClusterConfig
 }
 
 // InvalidateClusterConfigurationCache removes a ClusterConfiguration entry from the
-// in-process write-through cache (e.g. after deletion or conflict).
+// in-process write-through cache (e.g. after deletion or conflict) and cancels any
+// pending deferred timestamp flush for that ClusterConfiguration.
 func InvalidateClusterConfigurationCache(namespace, name string) {
+	key := types.NamespacedName{Namespace: namespace, Name: name}
 	ccCacheMu.Lock()
-	delete(ccCache, types.NamespacedName{Namespace: namespace, Name: name})
+	delete(ccCache, key)
 	ccCacheMu.Unlock()
+	ccRefreshMu.Lock()
+	if batch, ok := ccPendingBatches[key]; ok {
+		if batch.timer != nil {
+			batch.timer.Stop()
+		}
+		delete(ccPendingBatches, key)
+	}
+	ccRefreshMu.Unlock()
 }
 
-func getNewerCachedClusterConfiguration(c client.Client, key types.NamespacedName,
-	current *configv1beta1.ClusterConfiguration) *configv1beta1.ClusterConfiguration {
+func resolveCachedClusterConfiguration(c client.Client, key types.NamespacedName,
+	current *configv1beta1.ClusterConfiguration) (*configv1beta1.ClusterConfiguration, bool) {
 
 	if getCCAPIReaderFor(c) == nil || current == nil {
-		return nil
+		return current, false
 	}
 	curRV := parseCCRV(current.ResourceVersion)
 	ccCacheMu.RLock()
 	cached := ccCache[key]
-	var out *configv1beta1.ClusterConfiguration
-	if cached != nil && cached.UID == current.UID && parseCCRV(cached.ResourceVersion) > curRV {
-		out = cached.DeepCopy()
+	if cached != nil && cached.UID == current.UID {
+		cachedRV := parseCCRV(cached.ResourceVersion)
+		if cachedRV > curRV {
+			out := cached.DeepCopy()
+			ccCacheMu.RUnlock()
+			return out, true
+		}
+		if cachedRV == curRV && cachedRV > 0 {
+			ccCacheMu.RUnlock()
+			return current, true
+		}
 	}
 	ccCacheMu.RUnlock()
-	return out
+	return current, false
+}
+
+type deployedResIdentity struct {
+	group          string
+	version        string
+	kind           string
+	namespace      string
+	name           string
+	deploymentType configv1beta1.DeploymentType
+}
+
+func sameDeployedResourceIdentity(a, b []configv1beta1.DeployedResource) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	counts := make(map[deployedResIdentity]int, len(a))
+	for i := range a {
+		r := a[i]
+		counts[deployedResIdentity{r.Group, r.Version, r.Kind, r.Namespace, r.Name, r.DeploymentType}]++
+	}
+	for i := range b {
+		r := b[i]
+		k := deployedResIdentity{r.Group, r.Version, r.Kind, r.Namespace, r.Name, r.DeploymentType}
+		n, ok := counts[k]
+		if !ok || n == 0 {
+			return false
+		}
+		counts[k] = n - 1
+	}
+	return true
+}
+
+type deployedChartIdentity struct {
+	repoURL      string
+	releaseName  string
+	namespace    string
+	chartVersion string
+	appVersion   string
+	icon         string
+}
+
+func sameDeployedChartIdentity(a, b []configv1beta1.Chart) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	counts := make(map[deployedChartIdentity]int, len(a))
+	for i := range a {
+		ch := a[i]
+		counts[deployedChartIdentity{ch.RepoURL, ch.ReleaseName, ch.Namespace, ch.ChartVersion, ch.AppVersion, ch.Icon}]++
+	}
+	for i := range b {
+		ch := b[i]
+		k := deployedChartIdentity{ch.RepoURL, ch.ReleaseName, ch.Namespace, ch.ChartVersion, ch.AppVersion, ch.Icon}
+		n, ok := counts[k]
+		if !ok || n == 0 {
+			return false
+		}
+		counts[k] = n - 1
+	}
+	return true
+}
+
+func featureIdentityUnchanged(existing *configv1beta1.Feature,
+	policyDeployed []configv1beta1.DeployedResource, chartDeployed []configv1beta1.Chart) bool {
+
+	if policyDeployed != nil && !sameDeployedResourceIdentity(existing.Resources, policyDeployed) {
+		return false
+	}
+	if chartDeployed != nil && !sameDeployedChartIdentity(existing.Charts, chartDeployed) {
+		return false
+	}
+	return policyDeployed != nil || chartDeployed != nil
+}
+
+func cancelPendingCCTimestampRefresh(ccKey types.NamespacedName, fKey ccFeatureKey) {
+	ccRefreshMu.Lock()
+	if batch, ok := ccPendingBatches[ccKey]; ok {
+		delete(batch.updates, fKey)
+		if len(batch.updates) == 0 {
+			if batch.timer != nil {
+				batch.timer.Stop()
+			}
+			delete(ccPendingBatches, ccKey)
+		}
+	}
+	ccRefreshMu.Unlock()
+}
+
+func scheduleCCTimestampRefresh(c client.Client, ccKey types.NamespacedName, fKey ccFeatureKey,
+	policyDeployed []configv1beta1.DeployedResource, chartDeployed []configv1beta1.Chart) bool {
+
+	var polCopy []configv1beta1.DeployedResource
+	if policyDeployed != nil {
+		polCopy = make([]configv1beta1.DeployedResource, len(policyDeployed))
+		copy(polCopy, policyDeployed)
+	}
+	var chartCopy []configv1beta1.Chart
+	if chartDeployed != nil {
+		chartCopy = make([]configv1beta1.Chart, len(chartDeployed))
+		copy(chartCopy, chartDeployed)
+	}
+
+	ccRefreshMu.Lock()
+	defer ccRefreshMu.Unlock()
+	batch, ok := ccPendingBatches[ccKey]
+	if !ok {
+		if len(ccPendingBatches) >= maxPendingCCBatches {
+			return false
+		}
+		batch = &ccPendingBatch{
+			c:       c,
+			updates: make(map[ccFeatureKey]ccTimestampUpdate),
+		}
+		ccPendingBatches[ccKey] = batch
+		scheduled := batch
+		batch.timer = time.AfterFunc(ccTimestampFlushDelay, func() {
+			flushCCTimestampRefresh(ccKey, scheduled)
+		})
+	}
+	batch.c = c
+	batch.updates[fKey] = ccTimestampUpdate{
+		policyDeployed: polCopy,
+		chartDeployed:  chartCopy,
+	}
+	return true
+}
+
+func flushCCTimestampRefresh(ccKey types.NamespacedName, expected *ccPendingBatch) {
+	unlock := LockClusterConfiguration(ccKey.Namespace, ccKey.Name)
+	defer unlock()
+
+	ccRefreshMu.Lock()
+	batch, ok := ccPendingBatches[ccKey]
+	if !ok || batch != expected || len(batch.updates) == 0 {
+		ccRefreshMu.Unlock()
+		return
+	}
+	if batch.timer != nil {
+		batch.timer.Stop()
+	}
+	c := batch.c
+	updates := batch.updates
+	delete(ccPendingBatches, ccKey)
+	ccRefreshMu.Unlock()
+
+	if getCCAPIReaderFor(c) == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), ccTimestampFlushTimout)
+	defer cancel()
+
+	attempt := 0
+	_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		reader := client.Reader(c)
+		if attempt > 0 {
+			InvalidateClusterConfigurationCache(ccKey.Namespace, ccKey.Name)
+			if live := getCCAPIReaderFor(c); live != nil {
+				reader = live
+			}
+		}
+		attempt++
+
+		cc := &configv1beta1.ClusterConfiguration{}
+		if err := reader.Get(ctx, ccKey, cc); err != nil {
+			if apierrors.IsNotFound(err) {
+				InvalidateClusterConfigurationCache(ccKey.Namespace, ccKey.Name)
+				return nil
+			}
+			return err
+		}
+		if attempt == 1 {
+			cc, _ = resolveCachedClusterConfiguration(c, ccKey, cc)
+		}
+
+		changed := false
+		for fKey, upd := range updates {
+			idx, idxErr := configv1beta1.GetClusterConfigurationSectionIndex(cc, fKey.profileKind, fKey.profileName)
+			if idxErr != nil {
+				continue
+			}
+			var features *[]configv1beta1.Feature
+			if fKey.profileKind == configv1beta1.ClusterProfileKind {
+				features = &cc.Status.ClusterProfileResources[idx].Features
+			} else {
+				features = &cc.Status.ProfileResources[idx].Features
+			}
+			for i := range *features {
+				if (*features)[i].FeatureID != fKey.featureID {
+					continue
+				}
+				// Never overwrite a newer resource/chart set change with a stale timestamp refresh.
+				if !featureIdentityUnchanged(&(*features)[i], upd.policyDeployed, upd.chartDeployed) {
+					break
+				}
+				if upd.policyDeployed != nil {
+					(*features)[i].Resources = upd.policyDeployed
+				}
+				if upd.chartDeployed != nil {
+					(*features)[i].Charts = upd.chartDeployed
+				}
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			return nil
+		}
+		if err := c.Status().Update(ctx, cc); err != nil {
+			return err
+		}
+		RecordClusterConfiguration(c, cc)
+		return nil
+	})
 }
 
 func mergeDeployedResources(prev, current []configv1beta1.DeployedResource) []configv1beta1.DeployedResource {
@@ -227,10 +524,9 @@ func UpdateClusterConfigurationReturningPrev(ctx context.Context, c client.Clien
 			}
 			return getErr
 		}
+		fromWriteThroughCache := false
 		if attempt == 1 {
-			if newer := getNewerCachedClusterConfiguration(c, ccKey, clusterConfiguration); newer != nil {
-				clusterConfiguration = newer
-			}
+			clusterConfiguration, fromWriteThroughCache = resolveCachedClusterConfiguration(c, ccKey, clusterConfiguration)
 		}
 
 		var index int
@@ -244,6 +540,7 @@ func UpdateClusterConfigurationReturningPrev(ctx context.Context, c client.Clien
 			// never duplicate an entry or livelock if another profile recreated the object.
 			if live := getCCAPIReaderFor(c); live != nil && reader != live {
 				if liveErr := live.Get(ctx, ccKey, clusterConfiguration); liveErr == nil {
+					fromWriteThroughCache = false
 					index, getErr = configv1beta1.GetClusterConfigurationSectionIndex(clusterConfiguration, profileRef.Kind, profileRef.Name)
 				}
 			}
@@ -294,9 +591,11 @@ func UpdateClusterConfigurationReturningPrev(ctx context.Context, c client.Clien
 		} else {
 			features = &clusterConfiguration.Status.ProfileResources[index].Features
 		}
+		var existingFeature *configv1beta1.Feature
 		for i := range *features {
 			if (*features)[i].FeatureID == featureID {
 				hasPrevSection = true
+				existingFeature = &(*features)[i]
 				if len((*features)[i].Resources) > 0 {
 					prevResources = make([]configv1beta1.DeployedResource, len((*features)[i].Resources))
 					copy(prevResources, (*features)[i].Resources)
@@ -308,6 +607,25 @@ func UpdateClusterConfigurationReturningPrev(ctx context.Context, c client.Clien
 		if mergeWithPrev && len(prevResources) > 0 {
 			toWrite = mergeDeployedResources(prevResources, policyDeployed)
 		}
+		fKey := ccFeatureKey{
+			profileKind: profileRef.Kind,
+			profileName: profileRef.Name,
+			featureID:   featureID,
+		}
+		// Fast path: when our in-process write-through cache is authoritative (no external
+		// newer RV observed), this is a steady-state deploy (!clean && !mergeWithPrev), and
+		// the deployed resource/chart identity set is 100% identical (only LastAppliedTime
+		// changed), avoid blocking the deploy critical path on a full-object ClusterConfiguration
+		// Status().Update (~155-174ms on large fleets) and coalesce the timestamp refresh async.
+		if fromWriteThroughCache && !clean && !mergeWithPrev && existingFeature != nil &&
+			(len(toWrite) > 0 || len(chartDeployed) > 0) &&
+			featureIdentityUnchanged(existingFeature, toWrite, chartDeployed) {
+			if scheduleCCTimestampRefresh(c, ccKey, fKey, toWrite, chartDeployed) {
+				return nil
+			}
+		}
+
+		cancelPendingCCTimestampRefresh(ccKey, fKey)
 		updated, updErr := updateFeatureResources(ctx, c, clusterConfiguration, features, featureID, toWrite, chartDeployed)
 		if updErr != nil {
 			return updErr

@@ -77,12 +77,40 @@ func fetchKubeadmControlPlane(ctx context.Context, cluster *clusterv1.Cluster,
 	return kubeadmControlPlane, err
 }
 
+func cloneClusterObjects(src *currentClusterObjects) *currentClusterObjects {
+	if src == nil {
+		return nil
+	}
+	dst := &currentClusterObjects{}
+	if src.Cluster != nil {
+		dst.Cluster = runtime.DeepCopyJSON(src.Cluster)
+	}
+	if src.KubeadmControlPlane != nil {
+		dst.KubeadmControlPlane = runtime.DeepCopyJSON(src.KubeadmControlPlane)
+	}
+	if src.InfrastructureProvider != nil {
+		dst.InfrastructureProvider = runtime.DeepCopyJSON(src.InfrastructureProvider)
+	}
+	return dst
+}
+
 // fetchClusterObjects fetches resources representing a cluster.
 // All fetched objects are in the management cluster.
 // Currently limited to Cluster and Infrastructure Provider
 func fetchClusterObjects(ctx context.Context, config *rest.Config, c client.Client,
 	clusterNamespace, clusterName string, clusterType libsveltosv1beta1.ClusterType,
 	logger logr.Logger) (*currentClusterObjects, error) {
+
+	cache := getInitPassCache(ctx)
+	cacheKey := fmt.Sprintf("%s/%s/%s", clusterType, clusterNamespace, clusterName)
+	if cache != nil {
+		cache.mu.Lock()
+		cached := cache.clusterObjects[cacheKey]
+		cache.mu.Unlock()
+		if cached != nil {
+			return cloneClusterObjects(cached), nil
+		}
+	}
 
 	logger.V(logs.LogDebug).Info(fmt.Sprintf("Fetch cluster %s: %s/%s",
 		clusterType, clusterNamespace, clusterName))
@@ -99,14 +127,36 @@ func fetchClusterObjects(ctx context.Context, config *rest.Config, c client.Clie
 	var kubeadmControlPlane *unstructured.Unstructured
 	if clusterType == libsveltosv1beta1.ClusterTypeCapi {
 		cluster = genericCluster.(*clusterv1.Cluster)
-		provider, err = fetchInfrastructureProvider(ctx, cluster)
-		if err != nil {
-			return nil, err
-		}
-
-		kubeadmControlPlane, err = fetchKubeadmControlPlane(ctx, cluster)
-		if err != nil {
-			return nil, err
+		hasInfra := cluster.Spec.InfrastructureRef.APIGroup != "" && cluster.Spec.InfrastructureRef.Kind != ""
+		hasCP := cluster.Spec.ControlPlaneRef.APIGroup != "" && cluster.Spec.ControlPlaneRef.Kind != ""
+		if hasInfra && hasCP {
+			var wg sync.WaitGroup
+			var infraErr, cpErr error
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				provider, infraErr = fetchInfrastructureProvider(ctx, cluster)
+			}()
+			go func() {
+				defer wg.Done()
+				kubeadmControlPlane, cpErr = fetchKubeadmControlPlane(ctx, cluster)
+			}()
+			wg.Wait()
+			if infraErr != nil {
+				return nil, infraErr
+			}
+			if cpErr != nil {
+				return nil, cpErr
+			}
+		} else {
+			provider, err = fetchInfrastructureProvider(ctx, cluster)
+			if err != nil {
+				return nil, err
+			}
+			kubeadmControlPlane, err = fetchKubeadmControlPlane(ctx, cluster)
+			if err != nil {
+				return nil, err
+			}
 		}
 		unstructuredCluster, err = runtime.DefaultUnstructuredConverter.ToUnstructured(genericCluster)
 		if err != nil {
@@ -127,6 +177,12 @@ func fetchClusterObjects(ctx context.Context, config *rest.Config, c client.Clie
 	}
 	if kubeadmControlPlane != nil {
 		result.KubeadmControlPlane = kubeadmControlPlane.UnstructuredContent()
+	}
+	if cache != nil {
+		stored := cloneClusterObjects(result)
+		cache.mu.Lock()
+		cache.clusterObjects[cacheKey] = stored
+		cache.mu.Unlock()
 	}
 	return result, nil
 }

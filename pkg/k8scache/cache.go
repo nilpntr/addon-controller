@@ -25,6 +25,7 @@ package k8scache
 
 import (
 	"container/list"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -40,10 +41,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
 	memory "k8s.io/client-go/discovery/cached"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/restmapper"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -57,15 +60,41 @@ const (
 	defaultHTTPTimeout = 5 * time.Minute
 	knownNamespaceTTL  = 60 * time.Second
 	maxKnownNamespaces = 512
+	maxAppliedStates   = 4096
 )
+
+// AppliedObjectKey identifies a Kubernetes object within one target cluster Entry.
+type AppliedObjectKey struct {
+	GVK       schema.GroupVersionKind
+	Namespace string
+	Name      string
+}
+
+// AppliedObjectState records the last server-confirmed UID, ResourceVersion, hash, and
+// ownership metadata written by this controller for an object so subsequent updates by
+// the same owner/reference can use 1-RTT RV-guarded Server-Side Apply without a pre-GET.
+type AppliedObjectState struct {
+	UID             types.UID
+	ResourceVersion string
+	PolicyHash      string
+	OwnerKind       string
+	OwnerNamespace  string
+	OwnerName       string
+	OwnerUID        types.UID
+	RefKind         string
+	RefNamespace    string
+	RefName         string
+}
 
 // Entry holds reusable Kubernetes clients and cached discovery state for one rest.Config identity.
 type Entry struct {
+	Identity        [32]byte
 	Config          *rest.Config
 	HTTPClient      *http.Client
 	Dynamic         dynamic.Interface
 	WatchDynamic    dynamic.Interface
 	WatchHTTPClient *http.Client
+	Metadata        metadata.Interface
 	Clientset       kubernetes.Interface
 	CachedDiscovery discovery.CachedDiscoveryInterface
 	Mapper          *restmapper.DeferredDiscoveryRESTMapper
@@ -75,11 +104,19 @@ type Entry struct {
 	resetMu   sync.Mutex
 	lastReset time.Time
 
+	mappingMu  sync.RWMutex
+	mappingGen uint64
+	mappings   map[schema.GroupVersionKind]*meta.RESTMapping
+
 	ctrlMu      sync.RWMutex
 	ctrlClients map[*runtime.Scheme]client.Client
 
 	nsMu    sync.RWMutex
 	knownNS map[string]time.Time
+
+	appliedMu        sync.RWMutex
+	appliedStates    map[AppliedObjectKey]AppliedObjectState
+	appliedCooldowns map[AppliedObjectKey]time.Time
 }
 
 // closeIdle closes idle network connections when an entry is evicted or cleared.
@@ -145,6 +182,151 @@ func (e *Entry) ForgetNamespace(ns string) {
 	e.nsMu.Unlock()
 }
 
+// GetAppliedState returns the last server-confirmed applied state for key on this Entry.
+func (e *Entry) GetAppliedState(key AppliedObjectKey) (AppliedObjectState, bool) {
+	if e == nil {
+		return AppliedObjectState{}, false
+	}
+	e.appliedMu.RLock()
+	st, ok := e.appliedStates[key]
+	e.appliedMu.RUnlock()
+	return st, ok
+}
+
+// SetAppliedState records the last server-confirmed applied state for key on this Entry.
+func (e *Entry) SetAppliedState(key AppliedObjectKey, state AppliedObjectState) {
+	if e == nil || state.ResourceVersion == "" {
+		return
+	}
+	e.appliedMu.Lock()
+	if e.appliedStates == nil {
+		e.appliedStates = make(map[AppliedObjectKey]AppliedObjectState)
+	}
+	if len(e.appliedStates) >= maxAppliedStates {
+		clear(e.appliedStates)
+	}
+	e.appliedStates[key] = state
+	e.appliedMu.Unlock()
+}
+
+// ForgetAppliedState removes key from the applied-state cache (e.g. after conflict or undeploy).
+func (e *Entry) ForgetAppliedState(key AppliedObjectKey) {
+	if e == nil {
+		return
+	}
+	e.appliedMu.Lock()
+	delete(e.appliedStates, key)
+	e.appliedMu.Unlock()
+}
+
+// RecordAppliedConflict forgets key and puts it on an optimistic-SSA cooldown so objects
+// whose ResourceVersion is frequently mutated by other controllers (e.g. Deployment status)
+// do not repeatedly pay a 409 Conflict + fallback round trip.
+func (e *Entry) RecordAppliedConflict(key AppliedObjectKey, cooldown time.Duration) {
+	if e == nil {
+		return
+	}
+	now := time.Now()
+	e.appliedMu.Lock()
+	delete(e.appliedStates, key)
+	if cooldown > 0 {
+		if e.appliedCooldowns == nil {
+			e.appliedCooldowns = make(map[AppliedObjectKey]time.Time)
+		}
+		if len(e.appliedCooldowns) >= maxAppliedStates {
+			for k, exp := range e.appliedCooldowns {
+				if !now.Before(exp) {
+					delete(e.appliedCooldowns, k)
+				}
+			}
+			if len(e.appliedCooldowns) >= maxAppliedStates {
+				clear(e.appliedCooldowns)
+			}
+		}
+		e.appliedCooldowns[key] = now.Add(cooldown)
+	}
+	e.appliedMu.Unlock()
+}
+
+// IsAppliedCoolingDown reports whether optimistic SSA is currently cooling down for key.
+func (e *Entry) IsAppliedCoolingDown(key AppliedObjectKey) bool {
+	if e == nil {
+		return false
+	}
+	e.appliedMu.RLock()
+	exp, ok := e.appliedCooldowns[key]
+	e.appliedMu.RUnlock()
+	return ok && time.Now().Before(exp)
+}
+
+func (e *Entry) clearMappingCache() {
+	e.mappingMu.Lock()
+	e.mappingGen++
+	clear(e.mappings)
+	e.mappingMu.Unlock()
+}
+
+// resettableEntryMapper wraps Entry.Mapper so external callers (such as Helm's CRD
+// installer or controller-runtime clients) calling Reset() also clear Entry.mappings.
+type resettableEntryMapper struct {
+	*restmapper.DeferredDiscoveryRESTMapper
+	entry *Entry
+}
+
+func (m *resettableEntryMapper) Reset() {
+	m.entry.clearMappingCache()
+	m.DeferredDiscoveryRESTMapper.Reset()
+}
+
+func (m *resettableEntryMapper) ResetWithContext(ctx context.Context) {
+	m.entry.clearMappingCache()
+	m.DeferredDiscoveryRESTMapper.ResetWithContext(ctx)
+}
+
+// ResettableMapper returns a meta.ResettableRESTMapper whose Reset also clears the
+// per-Entry O(1) RESTMapping cache.
+func (e *Entry) ResettableMapper() meta.ResettableRESTMapper {
+	return &resettableEntryMapper{
+		DeferredDiscoveryRESTMapper: e.Mapper,
+		entry:                       e,
+	}
+}
+
+// RESTMapping resolves gvk using an O(1) per-Entry cache backed by DeferredDiscoveryRESTMapper,
+// avoiding repeated PriorityRESTMapper slice allocations across every applied resource.
+// When refreshOnNoMatch is true, refreshes discovery once on NoMatchError.
+func (e *Entry) RESTMapping(gvk schema.GroupVersionKind, refreshOnNoMatch bool) (*meta.RESTMapping, error) {
+	e.mappingMu.RLock()
+	gen := e.mappingGen
+	if m, ok := e.mappings[gvk]; ok {
+		e.mappingMu.RUnlock()
+		return m, nil
+	}
+	e.mappingMu.RUnlock()
+
+	mapping, err := e.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	if err != nil && refreshOnNoMatch && meta.IsNoMatchError(err) {
+		e.ResetDiscovery()
+		e.mappingMu.RLock()
+		gen = e.mappingGen
+		e.mappingMu.RUnlock()
+		mapping, err = e.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	e.mappingMu.Lock()
+	if e.mappingGen == gen {
+		if e.mappings == nil {
+			e.mappings = make(map[schema.GroupVersionKind]*meta.RESTMapping)
+		}
+		e.mappings[gvk] = mapping
+	}
+	e.mappingMu.Unlock()
+	return mapping, nil
+}
+
 // ResetDiscovery invalidates discovery & mapper at most once per minResetInterval
 // to prevent concurrent NoMatch discovery storms.
 func (e *Entry) ResetDiscovery() {
@@ -155,6 +337,7 @@ func (e *Entry) ResetDiscovery() {
 	}
 	e.CachedDiscovery.Invalidate()
 	e.Mapper.Reset()
+	e.clearMappingCache()
 	e.lastReset = time.Now()
 }
 
@@ -169,6 +352,7 @@ func (e *Entry) ResetDiscoveryIfOlderThan(before time.Time) {
 	}
 	e.CachedDiscovery.Invalidate()
 	e.Mapper.Reset()
+	e.clearMappingCache()
 	e.lastReset = time.Now()
 }
 
@@ -178,6 +362,7 @@ func (e *Entry) ForceResetDiscovery() {
 	defer e.resetMu.Unlock()
 	e.CachedDiscovery.Invalidate()
 	e.Mapper.Reset()
+	e.clearMappingCache()
 	e.lastReset = time.Now()
 }
 
@@ -198,7 +383,7 @@ func (e *Entry) GetControllerClient(scheme *runtime.Scheme) (client.Client, erro
 	}
 	c, err := client.New(e.Config, client.Options{
 		Scheme:     scheme,
-		Mapper:     e.Mapper,
+		Mapper:     e.ResettableMapper(),
 		HTTPClient: e.HTTPClient,
 	})
 	if err != nil {
@@ -226,11 +411,7 @@ func (e *Entry) WatchDynamicResourceInterface(gvk schema.GroupVersionKind, names
 }
 
 func (e *Entry) dynamicResourceInterface(dyn dynamic.Interface, gvk schema.GroupVersionKind, namespace string) (dynamic.ResourceInterface, *meta.RESTMapping, error) {
-	mapping, err := e.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
-	if err != nil && meta.IsNoMatchError(err) {
-		e.ResetDiscovery()
-		mapping, err = e.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
-	}
+	mapping, err := e.RESTMapping(gvk, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -688,6 +869,12 @@ func buildEntry(src *rest.Config, onUnauthorized func()) (*Entry, error) {
 		return nil, err
 	}
 
+	metaClient, err := metadata.NewForConfigAndClient(cfg, httpClient)
+	if err != nil {
+		httpClient.CloseIdleConnections()
+		return nil, err
+	}
+
 	clientset, err := kubernetes.NewForConfigAndClient(cfg, httpClient)
 	if err != nil {
 		httpClient.CloseIdleConnections()
@@ -704,15 +891,18 @@ func buildEntry(src *rest.Config, onUnauthorized func()) (*Entry, error) {
 	mapper := restmapper.NewDeferredDiscoveryRESTMapper(cachedDC)
 
 	return &Entry{
+		Identity:        ConfigKey(cfg),
 		Config:          cfg,
 		HTTPClient:      httpClient,
 		Dynamic:         dynClient,
 		WatchDynamic:    watchDynClient,
 		WatchHTTPClient: watchHTTPClient,
+		Metadata:        metaClient,
 		Clientset:       clientset,
 		CachedDiscovery: cachedDC,
 		Mapper:          mapper,
 		baseTransport:   capturedBase,
+		mappings:        make(map[schema.GroupVersionKind]*meta.RESTMapping),
 		ctrlClients:     make(map[*runtime.Scheme]client.Client),
 	}, nil
 }
@@ -756,11 +946,12 @@ func GetClientset(cfg *rest.Config) (kubernetes.Interface, error) {
 	return entry.Clientset, nil
 }
 
-// GetDiscoveryAndMapper returns the cached discovery client and DeferredDiscoveryRESTMapper for cfg.
-func GetDiscoveryAndMapper(cfg *rest.Config) (discovery.CachedDiscoveryInterface, *restmapper.DeferredDiscoveryRESTMapper, error) {
+// GetDiscoveryAndMapper returns the cached discovery client and a resettable RESTMapper
+// for cfg whose Reset() also invalidates the per-Entry O(1) RESTMapping cache.
+func GetDiscoveryAndMapper(cfg *rest.Config) (discovery.CachedDiscoveryInterface, meta.ResettableRESTMapper, error) {
 	entry, err := Default().Get(cfg)
 	if err != nil {
 		return nil, nil, err
 	}
-	return entry.CachedDiscovery, entry.Mapper, nil
+	return entry.CachedDiscovery, entry.ResettableMapper(), nil
 }

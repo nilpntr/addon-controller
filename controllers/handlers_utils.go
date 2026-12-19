@@ -41,8 +41,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/retry"
@@ -180,10 +182,17 @@ func deployContentOfSource(ctx context.Context, deployingToMgmtCluster bool, des
 
 	// Path can be expressed as a template and instantiate using Cluster fields and
 	// TemplateResourceRefs-collected resources.
-	instantiatedPath, err := instantiateTemplateValues(ctx, getManagementClusterConfig(), getManagementClusterClient(),
-		dCtx.clusterSummary, dCtx.clusterSummary.GetName(), path, dCtx.clusterObjects, dCtx.mgmtResources, logger)
-	if err != nil {
-		return nil, err
+	instantiatedPath := path
+	if strings.Contains(path, "{{") {
+		clusterObjects, err := dCtx.getClusterObjects(ctx, logger)
+		if err != nil {
+			return nil, err
+		}
+		instantiatedPath, err = instantiateTemplateValues(ctx, getManagementClusterConfig(), getManagementClusterClient(),
+			dCtx.clusterSummary, dCtx.clusterSummary.GetName(), path, clusterObjects, dCtx.mgmtResources, logger)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	logger.V(logs.LogDebug).Info(fmt.Sprintf("using path %s", instantiatedPath))
@@ -320,7 +329,14 @@ func deployContent(ctx context.Context, deployingToMgmtCluster bool, destConfig 
 	subresources := getSubresources(referencedObject)
 	instantiateTemplate := instantiateTemplate(referencedObject, logger)
 	instantiateLua := instantiateWithLua(referencedObject, logger)
-	resources, err := collectContent(ctx, dCtx.clusterSummary, dCtx.mgmtResources, dCtx.clusterObjects,
+	var clusterObjects *currentClusterObjects
+	if instantiateTemplate {
+		clusterObjects, err = dCtx.getClusterObjects(ctx, logger)
+		if err != nil {
+			return nil, err
+		}
+	}
+	resources, err := collectContent(ctx, dCtx.clusterSummary, dCtx.mgmtResources, clusterObjects,
 		data, instantiateTemplate, instantiateLua, logger)
 	if err != nil {
 		return nil, err
@@ -647,6 +663,95 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 			return res
 		}
 
+		// Optimistic 1-RTT RV-guarded Server-Side Apply fast path: when this controller
+		// already applied this exact object for the same owner and reference, send SSA
+		// directly carrying the last server-confirmed ResourceVersion without a pre-GET.
+		// Kubernetes enforces metadata.resourceVersion atomically on SSA: any external
+		// modification or ownership takeover fails with 409 Conflict without overwriting,
+		// and we fall back cleanly to CanDeployResource + UpdateResource.
+		canOptimisticSSA := !isDryRun &&
+			policy.GetKind() != customResourceDefinitionKind &&
+			len(subresources) == 0 &&
+			len(clusterSummary.Spec.ClusterProfileSpec.DriftExclusions) == 0 &&
+			!forceRecreate &&
+			!deployer.HasForceRecreateAnnotation(policy)
+		stateKey := k8scache.AppliedObjectKey{
+			GVK:       policy.GroupVersionKind(),
+			Namespace: policy.GetNamespace(),
+			Name:      policy.GetName(),
+		}
+		ownerKind := profile.GetObjectKind().GroupVersionKind().Kind
+		ownerNS := profile.GetNamespace()
+		ownerName := profile.GetName()
+		ownerUID := profile.GetUID()
+		refKind := referencedObject.GetObjectKind().GroupVersionKind().Kind
+		refNS := referencedObject.Namespace
+		refName := referencedObject.Name
+
+		if canOptimisticSSA && !cacheEntry.IsAppliedCoolingDown(stateKey) {
+			if prev, ok := cacheEntry.GetAppliedState(stateKey); ok &&
+				prev.ResourceVersion != "" &&
+				prev.OwnerKind == ownerKind &&
+				prev.OwnerNamespace == ownerNS &&
+				prev.OwnerName == ownerName &&
+				prev.OwnerUID == ownerUID &&
+				prev.RefKind == refKind &&
+				prev.RefNamespace == refNS &&
+				prev.RefName == refName {
+
+				deployer.AddMetadata(policy, prev.ResourceVersion, profile,
+					clusterSummary.Spec.ClusterProfileSpec.ExtraLabels, clusterSummary.Spec.ClusterProfileSpec.ExtraAnnotations)
+				addStaleResourceScopingAnnotations(policy, deployingToMgmtCluster, clusterSummary)
+
+				if data, encErr := runtime.Encode(unstructured.UnstructuredJSONScheme, policy); encErr == nil {
+					forceConflict := true
+					patchOpts := metav1.PatchOptions{
+						FieldManager: "application/apply-patch",
+						Force:        &forceConflict,
+					}
+					if updatedPolicy, patchErr := dr.Patch(ctx, policy.GetName(), types.ApplyPatchType, data, patchOpts); patchErr == nil && updatedPolicy != nil {
+						cacheEntry.SetAppliedState(stateKey, k8scache.AppliedObjectState{
+							UID:             updatedPolicy.GetUID(),
+							ResourceVersion: updatedPolicy.GetResourceVersion(),
+							PolicyHash:      policyHash,
+							OwnerKind:       ownerKind,
+							OwnerNamespace:  ownerNS,
+							OwnerName:       ownerName,
+							OwnerUID:        ownerUID,
+							RefKind:         refKind,
+							RefNamespace:    refNS,
+							RefName:         refName,
+						})
+						resource.LastAppliedTime = &metav1.Time{Time: time.Now()}
+						action := string(libsveltosv1beta1.NoResourceAction)
+						if updatedPolicy.GetUID() != prev.UID {
+							action = string(libsveltosv1beta1.CreateResourceAction)
+						} else if policyHash != prev.PolicyHash {
+							action = string(libsveltosv1beta1.UpdateResourceAction)
+						}
+						res.reports = append(res.reports, libsveltosv1beta1.ResourceReport{
+							Resource: *resource,
+							Action:   action,
+						})
+						return res
+					} else if patchErr != nil {
+						if apierrors.IsConflict(patchErr) {
+							cacheEntry.RecordAppliedConflict(stateKey, 5*time.Minute)
+						} else {
+							cacheEntry.ForgetAppliedState(stateKey)
+						}
+						if apierrors.IsNotFound(patchErr) && policy.GetNamespace() != "" {
+							cacheEntry.ForgetNamespace(policy.GetNamespace())
+							if !skipNamespaceCreation {
+								_ = deployer.CreateNamespace(ctx, destClient, isDryRun, policy.GetNamespace())
+							}
+						}
+					}
+				}
+				policy.SetResourceVersion("")
+			}
+		}
+
 		var resourceInfo *deployer.ResourceInfo
 		var requeue bool
 		resourceInfo, requeue, err = deployer.CanDeployResource(
@@ -702,11 +807,41 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 			logger,
 		)
 		if updatedPolicy != nil {
+			if err == nil && canOptimisticSSA && updatedPolicy.GetResourceVersion() != "" {
+				cacheEntry.SetAppliedState(stateKey, k8scache.AppliedObjectState{
+					UID:             updatedPolicy.GetUID(),
+					ResourceVersion: updatedPolicy.GetResourceVersion(),
+					PolicyHash:      policyHash,
+					OwnerKind:       ownerKind,
+					OwnerNamespace:  ownerNS,
+					OwnerName:       ownerName,
+					OwnerUID:        ownerUID,
+					RefKind:         refKind,
+					RefNamespace:    refNS,
+					RefName:         refName,
+				})
+			}
 			resource.LastAppliedTime = &metav1.Time{Time: time.Now()}
-			res.reports = append(res.reports, *deployer.GenerateResourceReport(policyHash, resourceInfo, updatedPolicy, resource))
+			if isDryRun {
+				res.reports = append(res.reports, *deployer.GenerateResourceReport(policyHash, resourceInfo, updatedPolicy, resource))
+			} else {
+				// Outside DryRun, ResourceReport.Message (computed via full YAML marshal + diff in
+				// GenerateResourceReport) is never persisted or read; skip the expensive YAML diff.
+				action := string(libsveltosv1beta1.NoResourceAction)
+				if resourceInfo == nil {
+					action = string(libsveltosv1beta1.CreateResourceAction)
+				} else if policyHash != resourceInfo.Hash {
+					action = string(libsveltosv1beta1.UpdateResourceAction)
+				}
+				res.reports = append(res.reports, libsveltosv1beta1.ResourceReport{
+					Resource: *resource,
+					Action:   action,
+				})
+			}
 		}
 
 		if err != nil {
+			cacheEntry.ForgetAppliedState(stateKey)
 			if apierrors.IsNotFound(err) && policy.GetNamespace() != "" {
 				cacheEntry.ForgetNamespace(policy.GetNamespace())
 			}
@@ -996,31 +1131,94 @@ func collectContent(ctx context.Context, clusterSummary *configv1beta1.ClusterSu
 			section = instance
 		}
 
-		elements, err := deployer.CustomSplit(section)
+		parsed, err := parseUnstructuredSection(section, logger)
 		if err != nil {
-			errorMsg := fmt.Sprintf("failed to split Data %.100s", section)
+			errorMsg := fmt.Sprintf("failed to get policy from Data %.100s", section)
 			logger.Error(err, errorMsg)
 			return nil, fmt.Errorf("%s: %w", errorMsg, err)
 		}
-
-		for i := range elements {
-			section := elements[i]
-			// Section can contain multiple resources separated by ---
-			policy, err := deployer.GetUnstructured([]byte(section), logger)
-			if err != nil {
-				errorMsg := fmt.Sprintf("failed to get policy from Data %.100s", section)
-				logger.Error(err, errorMsg)
-				return nil, fmt.Errorf("%s: %w", errorMsg, err)
-			}
-
-			if policy == nil {
-				continue
-			}
-
-			policies = append(policies, policy...)
-		}
+		policies = append(policies, parsed...)
 	}
 
+	return policies, nil
+}
+
+// parseUnstructuredSection decodes single- or multi-document YAML/JSON into Unstructured
+// objects in a single streaming pass without deployer.CustomSplit's decode -> yaml.Marshal
+// -> re-decode round-trip. Handles YAML string arrays (e.g. "- | apiVersion: ...") recursively
+// and falls back to deployer.CustomSplit/GetUnstructured for unusual non-map top-level docs.
+const maxYAMLArrayNesting = 2
+
+func parseUnstructuredSection(section string, logger logr.Logger) ([]*unstructured.Unstructured, error) {
+	return parseUnstructuredSectionDepth(section, logger, 0)
+}
+
+func parseUnstructuredSectionDepth(section string, logger logr.Logger, depth int) ([]*unstructured.Unstructured, error) {
+	if strings.TrimSpace(section) == "" {
+		return nil, nil
+	}
+
+	const bufferSize = 4096
+	dec := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(section), bufferSize)
+	var policies []*unstructured.Unstructured
+	for {
+		var raw any
+		err := dec.Decode(&raw)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case map[string]any:
+			u := &unstructured.Unstructured{}
+			u.SetUnstructuredContent(v)
+			policies = append(policies, u)
+		case []any:
+			if depth < maxYAMLArrayNesting && len(v) > 0 {
+				allStrings := true
+				for _, item := range v {
+					if _, ok := item.(string); !ok {
+						allStrings = false
+						break
+					}
+				}
+				if allStrings {
+					for _, item := range v {
+						sub, subErr := parseUnstructuredSectionDepth(item.(string), logger, depth+1)
+						if subErr != nil {
+							return nil, subErr
+						}
+						policies = append(policies, sub...)
+					}
+					continue
+				}
+			}
+			return parseUnstructuredFallback(section, logger)
+		default:
+			return parseUnstructuredFallback(section, logger)
+		}
+	}
+	return policies, nil
+}
+
+func parseUnstructuredFallback(section string, logger logr.Logger) ([]*unstructured.Unstructured, error) {
+	elements, err := deployer.CustomSplit(section)
+	if err != nil {
+		return nil, err
+	}
+	var policies []*unstructured.Unstructured
+	for i := range elements {
+		policy, err := deployer.GetUnstructured([]byte(elements[i]), logger)
+		if err != nil {
+			return nil, err
+		}
+		policies = append(policies, policy...)
+	}
 	return policies, nil
 }
 
@@ -1498,14 +1696,12 @@ func deployObjects(ctx context.Context, deployingToMgmtCluster bool, destClient 
 	mgmtResources map[string]*unstructured.Unstructured, logger logr.Logger,
 ) (reports []libsveltosv1beta1.ResourceReport, err error) {
 
-	clusterObjects, err := fetchClusterObjects(ctx, getManagementClusterConfig(), getManagementClusterClient(),
-		clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, clusterSummary.Spec.ClusterType, logger)
-	if err != nil {
-		return nil, err
+	if len(referencedObjects) == 0 {
+		return nil, nil
 	}
+
 	dCtx := &deploymentContext{
 		clusterSummary: clusterSummary,
-		clusterObjects: clusterObjects,
 		mgmtResources:  mgmtResources,
 	}
 
@@ -1770,6 +1966,22 @@ func processDeployedGVKs(ctx context.Context, isMgmtCluster bool, remoteConfig *
 				skipAnnotationKey, skipAnnotationValue := getClusterScopingAnnotation(&r, isMgmtCluster, clusterSummary)
 				rr, err := deployer.UndeployStaleResource(ctx, skipAnnotationKey, skipAnnotationValue, localClient,
 					profile, leavePolicies, isDryRun, r, currentPolicies, logger)
+				if err == nil && !isDryRun {
+					resInfo := deployer.GetPolicyInfo(&libsveltosv1beta1.Resource{
+						Kind:      r.GetKind(),
+						Group:     r.GroupVersionKind().Group,
+						Version:   r.GroupVersionKind().Version,
+						Namespace: r.GetNamespace(),
+						Name:      r.GetName(),
+					})
+					if _, stillDeployed := currentPolicies[resInfo]; !stillDeployed {
+						entry.ForgetAppliedState(k8scache.AppliedObjectKey{
+							GVK:       r.GroupVersionKind(),
+							Namespace: r.GetNamespace(),
+							Name:      r.GetName(),
+						})
+					}
+				}
 				results[idx] = delResult{rr: rr, err: err}
 			}(j, candidates[j])
 		}
@@ -2065,8 +2277,16 @@ func tryDirectUndeployFromClusterConfig(ctx context.Context, c client.Client,
 			return nil, nil
 		}
 		skipKey, skipVal := getClusterScopingAnnotation(u, false, clusterSummary)
-		return deployer.UndeployStaleResource(ctx, skipKey, skipVal, remoteClient,
+		rr, err := deployer.UndeployStaleResource(ctx, skipKey, skipVal, remoteClient,
 			profile, leavePolicies, false, *u, emptyPolicies, logger)
+		if err == nil {
+			entry.ForgetAppliedState(k8scache.AppliedObjectKey{
+				GVK:       u.GroupVersionKind(),
+				Namespace: u.GetNamespace(),
+				Name:      u.GetName(),
+			})
+		}
+		return rr, err
 	}
 
 	deleteByGet := func(res configv1beta1.DeployedResource) (*libsveltosv1beta1.ResourceReport, error) {
