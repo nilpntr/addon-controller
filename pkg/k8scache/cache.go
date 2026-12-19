@@ -33,6 +33,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -54,6 +55,8 @@ const (
 	maxCacheEntries    = 1024
 	minResetInterval   = 2 * time.Second
 	defaultHTTPTimeout = 5 * time.Minute
+	knownNamespaceTTL  = 60 * time.Second
+	maxKnownNamespaces = 512
 )
 
 // Entry holds reusable Kubernetes clients and cached discovery state for one rest.Config identity.
@@ -67,14 +70,21 @@ type Entry struct {
 	CachedDiscovery discovery.CachedDiscoveryInterface
 	Mapper          *restmapper.DeferredDiscoveryRESTMapper
 
+	baseTransport http.RoundTripper
+
 	resetMu   sync.Mutex
 	lastReset time.Time
 
 	ctrlMu      sync.RWMutex
 	ctrlClients map[*runtime.Scheme]client.Client
+
+	nsMu    sync.RWMutex
+	knownNS map[string]time.Time
 }
 
-// closeIdle closes idle network connections when an entry is evicted or invalidated.
+// closeIdle closes idle network connections when an entry is evicted or cleared.
+// Also closes on the captured raw baseTransport so wrappers like libsveltos's
+// authInvalidatingTransport (which do not forward CloseIdleConnections) cannot block it.
 func (e *Entry) closeIdle() {
 	if e == nil {
 		return
@@ -85,6 +95,54 @@ func (e *Entry) closeIdle() {
 	if e.WatchHTTPClient != nil {
 		e.WatchHTTPClient.CloseIdleConnections()
 	}
+	if ic, ok := e.baseTransport.(interface{ CloseIdleConnections() }); ok {
+		ic.CloseIdleConnections()
+	}
+}
+
+// IsNamespaceKnown reports whether ns was recently confirmed to exist on this cluster.
+func (e *Entry) IsNamespaceKnown(ns string) bool {
+	if e == nil || ns == "" {
+		return false
+	}
+	e.nsMu.RLock()
+	exp, ok := e.knownNS[ns]
+	e.nsMu.RUnlock()
+	return ok && time.Now().Before(exp)
+}
+
+// MarkNamespaceKnown records that ns exists on this cluster for knownNamespaceTTL.
+func (e *Entry) MarkNamespaceKnown(ns string) {
+	if e == nil || ns == "" {
+		return
+	}
+	now := time.Now()
+	e.nsMu.Lock()
+	if e.knownNS == nil {
+		e.knownNS = make(map[string]time.Time)
+	}
+	if len(e.knownNS) >= maxKnownNamespaces {
+		for k, exp := range e.knownNS {
+			if !now.Before(exp) {
+				delete(e.knownNS, k)
+			}
+		}
+		if len(e.knownNS) >= maxKnownNamespaces {
+			clear(e.knownNS)
+		}
+	}
+	e.knownNS[ns] = now.Add(knownNamespaceTTL)
+	e.nsMu.Unlock()
+}
+
+// ForgetNamespace evicts ns from the known-namespace cache (e.g. after a 404 NotFound).
+func (e *Entry) ForgetNamespace(ns string) {
+	if e == nil || ns == "" {
+		return
+	}
+	e.nsMu.Lock()
+	delete(e.knownNS, ns)
+	e.nsMu.Unlock()
 }
 
 // ResetDiscovery invalidates discovery & mapper at most once per minResetInterval
@@ -416,7 +474,7 @@ func (c *Cache) Get(cfg *rest.Config) (*Entry, error) {
 		return nil, errors.New("k8scache: nil rest.Config")
 	}
 	if !isCacheable(cfg) {
-		return buildEntry(cfg)
+		return buildEntry(cfg, nil)
 	}
 
 	key := ConfigKey(cfg)
@@ -446,10 +504,17 @@ func (c *Cache) Get(cfg *rest.Config) (*Entry, error) {
 		}
 		c.mu.Unlock()
 
-		entry, buildErr := buildEntry(cfg)
+		var entryRef atomic.Pointer[Entry]
+		onUnauthorized := func() {
+			if target := entryRef.Load(); target != nil {
+				c.invalidateEntry(key, target)
+			}
+		}
+		entry, buildErr := buildEntry(cfg, onUnauthorized)
 		if buildErr != nil {
 			return nil, buildErr
 		}
+		entryRef.Store(entry)
 
 		now = time.Now()
 		var evicted []*Entry
@@ -509,6 +574,22 @@ func (c *Cache) Invalidate(cfg *rest.Config) {
 	}
 }
 
+// invalidateEntry removes key only if its currently cached entry matches target,
+// preventing a delayed 401 on an old entry from evicting a newer replacement entry.
+// It intentionally does not call closeIdle() because client-go shares the base transport
+// across entries with the same TLS identity (e.g. healthy tenants on the same cluster).
+func (c *Cache) invalidateEntry(key [32]byte, target *Entry) {
+	c.mu.Lock()
+	if elem, ok := c.entries[key]; ok {
+		node := elem.Value.(*cacheNode)
+		if node.entry == target {
+			c.lru.Remove(elem)
+			delete(c.entries, key)
+		}
+	}
+	c.mu.Unlock()
+}
+
 // Clear removes all cached entries (useful in tests).
 func (c *Cache) Clear() {
 	c.mu.Lock()
@@ -524,15 +605,63 @@ func (c *Cache) Clear() {
 	}
 }
 
-func buildEntry(src *rest.Config) (*Entry, error) {
+// authEvictingTransport evicts the k8scache entry when any request receives HTTP 401
+// Unauthorized so rotated or expired credentials (e.g. EKS tokens, ExecProvider,
+// BearerTokenFile) are never stuck in the client or discovery cache.
+// HTTP 403 Forbidden is intentionally NOT treated as credential expiry because tenant
+// impersonation RBAC denials are normal and must not trigger cluster discovery storms.
+type authEvictingTransport struct {
+	base           http.RoundTripper
+	onUnauthorized func()
+}
+
+func (t *authEvictingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if resp != nil && resp.StatusCode == http.StatusUnauthorized && t.onUnauthorized != nil {
+		t.onUnauthorized()
+	}
+	return resp, err
+}
+
+func (t *authEvictingTransport) CloseIdleConnections() {
+	if ic, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		ic.CloseIdleConnections()
+	}
+}
+
+func (t *authEvictingTransport) WrappedRoundTripper() http.RoundTripper {
+	return t.base
+}
+
+func buildEntry(src *rest.Config, onUnauthorized func()) (*Entry, error) {
 	cfg := rest.CopyConfig(src)
 	if cfg.Timeout == 0 {
 		cfg.Timeout = defaultHTTPTimeout
 	}
-	// Wrap transport with OTel tracer (zero-overhead fast path when tracing is disabled).
-	cfg.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+
+	// Capture the raw base transport before any existing WrapTransport (such as
+	// libsveltos/lib/clustercache's authInvalidatingTransport, which does not forward
+	// CloseIdleConnections) wraps it, then layer OTel tracing and 401 self-eviction.
+	var (
+		captureOnce  sync.Once
+		capturedBase http.RoundTripper
+	)
+	prevWrap := cfg.WrapTransport
+	cfg.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
+		captureOnce.Do(func() {
+			capturedBase = rt
+		})
+		if prevWrap != nil {
+			rt = prevWrap(rt)
+		}
+		if onUnauthorized != nil {
+			rt = &authEvictingTransport{
+				base:           rt,
+				onUnauthorized: onUnauthorized,
+			}
+		}
 		return sveltosotel.WrapTransport("k8scache", rt)
-	})
+	}
 
 	httpClient, err := rest.HTTPClientFor(cfg)
 	if err != nil {
@@ -541,6 +670,7 @@ func buildEntry(src *rest.Config) (*Entry, error) {
 
 	dynClient, err := dynamic.NewForConfigAndClient(cfg, httpClient)
 	if err != nil {
+		httpClient.CloseIdleConnections()
 		return nil, err
 	}
 
@@ -560,11 +690,13 @@ func buildEntry(src *rest.Config) (*Entry, error) {
 
 	clientset, err := kubernetes.NewForConfigAndClient(cfg, httpClient)
 	if err != nil {
+		httpClient.CloseIdleConnections()
 		return nil, err
 	}
 
 	dc, err := discovery.NewDiscoveryClientForConfigAndClient(cfg, httpClient)
 	if err != nil {
+		httpClient.CloseIdleConnections()
 		return nil, err
 	}
 
@@ -580,6 +712,7 @@ func buildEntry(src *rest.Config) (*Entry, error) {
 		Clientset:       clientset,
 		CachedDiscovery: cachedDC,
 		Mapper:          mapper,
+		baseTransport:   capturedBase,
 		ctrlClients:     make(map[*runtime.Scheme]client.Client),
 	}, nil
 }

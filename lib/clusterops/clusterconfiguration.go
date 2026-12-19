@@ -19,6 +19,7 @@ package clusterops
 import (
 	"context"
 	"hash/fnv"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -33,13 +34,19 @@ import (
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 )
 
-const ccLockShards = 256
+const (
+	ccLockShards = 256
+	maxCCCache   = 1024
+)
 
 var (
 	ccLocks       [ccLockShards]sync.Mutex
 	ccAPIReaderMu sync.RWMutex
 	ccAPIReader   client.Reader
 	ccMgmtClient  client.Client
+
+	ccCacheMu sync.RWMutex
+	ccCache   = make(map[types.NamespacedName]*configv1beta1.ClusterConfiguration)
 )
 
 // SetClusterConfigurationAPIReader registers an uncached API reader used on conflict
@@ -50,6 +57,9 @@ func SetClusterConfigurationAPIReader(mgmtClient client.Client, r client.Reader)
 	ccMgmtClient = mgmtClient
 	ccAPIReader = r
 	ccAPIReaderMu.Unlock()
+	ccCacheMu.Lock()
+	clear(ccCache)
+	ccCacheMu.Unlock()
 }
 
 func getCCAPIReaderFor(c client.Client) client.Reader {
@@ -61,6 +71,92 @@ func getCCAPIReaderFor(c client.Client) client.Reader {
 		return r
 	}
 	return nil
+}
+
+func parseCCRV(rv string) uint64 {
+	v, err := strconv.ParseUint(rv, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+// RecordClusterConfiguration caches the latest successfully written ClusterConfiguration
+// for the production management client so subsequent updates start from a fresh RV without
+// hitting 409 conflicts against a lagging informer cache.
+func RecordClusterConfiguration(c client.Client, cc *configv1beta1.ClusterConfiguration) {
+	if cc == nil || getCCAPIReaderFor(c) == nil {
+		return
+	}
+	key := types.NamespacedName{Namespace: cc.Namespace, Name: cc.Name}
+	cp := cc.DeepCopy()
+	ccCacheMu.Lock()
+	if existing, ok := ccCache[key]; ok && existing.UID == cp.UID &&
+		parseCCRV(existing.ResourceVersion) > parseCCRV(cp.ResourceVersion) {
+		ccCacheMu.Unlock()
+		return
+	}
+	if len(ccCache) >= maxCCCache {
+		clear(ccCache)
+	}
+	ccCache[key] = cp
+	ccCacheMu.Unlock()
+}
+
+// InvalidateClusterConfigurationCache removes a ClusterConfiguration entry from the
+// in-process write-through cache (e.g. after deletion or conflict).
+func InvalidateClusterConfigurationCache(namespace, name string) {
+	ccCacheMu.Lock()
+	delete(ccCache, types.NamespacedName{Namespace: namespace, Name: name})
+	ccCacheMu.Unlock()
+}
+
+func getNewerCachedClusterConfiguration(c client.Client, key types.NamespacedName,
+	current *configv1beta1.ClusterConfiguration) *configv1beta1.ClusterConfiguration {
+
+	if getCCAPIReaderFor(c) == nil || current == nil {
+		return nil
+	}
+	curRV := parseCCRV(current.ResourceVersion)
+	ccCacheMu.RLock()
+	cached := ccCache[key]
+	var out *configv1beta1.ClusterConfiguration
+	if cached != nil && cached.UID == current.UID && parseCCRV(cached.ResourceVersion) > curRV {
+		out = cached.DeepCopy()
+	}
+	ccCacheMu.RUnlock()
+	return out
+}
+
+func mergeDeployedResources(prev, current []configv1beta1.DeployedResource) []configv1beta1.DeployedResource {
+	if len(prev) == 0 {
+		return current
+	}
+	type resKey struct {
+		group          string
+		version        string
+		kind           string
+		namespace      string
+		name           string
+		deploymentType configv1beta1.DeploymentType
+	}
+	seen := make(map[resKey]struct{}, len(current)+len(prev))
+	merged := make([]configv1beta1.DeployedResource, 0, len(current)+len(prev))
+	for i := range current {
+		r := current[i]
+		k := resKey{r.Group, r.Version, r.Kind, r.Namespace, r.Name, r.DeploymentType}
+		seen[k] = struct{}{}
+		merged = append(merged, r)
+	}
+	for i := range prev {
+		r := prev[i]
+		k := resKey{r.Group, r.Version, r.Kind, r.Namespace, r.Name, r.DeploymentType}
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			merged = append(merged, r)
+		}
+	}
+	return merged
 }
 
 // LockClusterConfiguration acquires an in-process per-ClusterConfiguration striped mutex
@@ -82,19 +178,41 @@ func UpdateClusterConfiguration(ctx context.Context, c client.Client, isDryRun, 
 	profileRef *corev1.ObjectReference, featureID libsveltosv1beta1.FeatureID,
 	policyDeployed []configv1beta1.DeployedResource, chartDeployed []configv1beta1.Chart) error {
 
+	_, _, err := UpdateClusterConfigurationReturningPrev(ctx, c, isDryRun, clean, false,
+		clusterNamespace, clusterName, clusterType, profileRef, featureID, policyDeployed, chartDeployed)
+	return err
+}
+
+// UpdateClusterConfigurationReturningPrev updates ClusterConfiguration for featureID and
+// atomically returns the previously recorded DeployedResources for that feature (and whether
+// the feature section existed) from the same locked read-modify-write, avoiding a second
+// live API GET before update. When mergeWithPrev is true (e.g. partial deploy after error),
+// previously recorded resources are preserved alongside policyDeployed so uncleaned resources
+// are never erased from ClusterConfiguration.
+func UpdateClusterConfigurationReturningPrev(ctx context.Context, c client.Client, isDryRun, clean, mergeWithPrev bool,
+	clusterNamespace, clusterName string, clusterType libsveltosv1beta1.ClusterType,
+	profileRef *corev1.ObjectReference, featureID libsveltosv1beta1.FeatureID,
+	policyDeployed []configv1beta1.DeployedResource, chartDeployed []configv1beta1.Chart,
+) (prevResources []configv1beta1.DeployedResource, hasPrevSection bool, err error) {
+
 	// No-op in DryRun mode
 	if isDryRun {
-		return nil
+		return nil, false, nil
 	}
 
 	ccName := getClusterConfigurationName(clusterName, clusterType)
+	ccKey := types.NamespacedName{Namespace: clusterNamespace, Name: ccName}
 	unlock := LockClusterConfiguration(clusterNamespace, ccName)
 	defer unlock()
 
 	attempt := 0
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		prevResources = nil
+		hasPrevSection = false
+
 		reader := client.Reader(c)
 		if attempt > 0 {
+			InvalidateClusterConfigurationCache(clusterNamespace, ccName)
 			if live := getCCAPIReaderFor(c); live != nil {
 				reader = live
 			}
@@ -102,34 +220,34 @@ func UpdateClusterConfiguration(ctx context.Context, c client.Client, isDryRun, 
 		attempt++
 		// Get ClusterConfiguration for managed Cluster
 		clusterConfiguration := &configv1beta1.ClusterConfiguration{}
-		err := reader.Get(ctx,
-			types.NamespacedName{
-				Namespace: clusterNamespace,
-				Name:      ccName,
-			},
-			clusterConfiguration)
-		if err != nil {
-			if apierrors.IsNotFound(err) && clean {
+		getErr := reader.Get(ctx, ccKey, clusterConfiguration)
+		if getErr != nil {
+			if apierrors.IsNotFound(getErr) && clean {
 				return nil
 			}
-			return err
+			return getErr
+		}
+		if attempt == 1 {
+			if newer := getNewerCachedClusterConfiguration(c, ccKey, clusterConfiguration); newer != nil {
+				clusterConfiguration = newer
+			}
 		}
 
 		var index int
-		index, err = configv1beta1.GetClusterConfigurationSectionIndex(clusterConfiguration, profileRef.Kind,
+		index, getErr = configv1beta1.GetClusterConfigurationSectionIndex(clusterConfiguration, profileRef.Kind,
 			profileRef.Name)
-		if err != nil {
+		if getErr != nil {
 			if clean {
 				return nil
 			}
 			// If section is missing on a cached read, re-read live before upserting so we
 			// never duplicate an entry or livelock if another profile recreated the object.
 			if live := getCCAPIReaderFor(c); live != nil && reader != live {
-				if liveErr := live.Get(ctx, types.NamespacedName{Namespace: clusterNamespace, Name: ccName}, clusterConfiguration); liveErr == nil {
-					index, err = configv1beta1.GetClusterConfigurationSectionIndex(clusterConfiguration, profileRef.Kind, profileRef.Name)
+				if liveErr := live.Get(ctx, ccKey, clusterConfiguration); liveErr == nil {
+					index, getErr = configv1beta1.GetClusterConfigurationSectionIndex(clusterConfiguration, profileRef.Kind, profileRef.Name)
 				}
 			}
-			if err != nil {
+			if getErr != nil {
 				// Restore OwnerReference too when self-healing a missing section so deleting
 				// another owning profile cannot drop this ClusterConfiguration.
 				if profileRef.UID != "" {
@@ -150,6 +268,8 @@ func UpdateClusterConfiguration(ctx context.Context, c client.Client, isDryRun, 
 						if updErr := c.Update(ctx, clusterConfiguration); updErr != nil {
 							return updErr
 						}
+						// Cache the persisted OwnerReference update BEFORE mutating Status in memory.
+						RecordClusterConfiguration(c, clusterConfiguration)
 					}
 				}
 				if profileRef.Kind == configv1beta1.ClusterProfileKind {
@@ -174,10 +294,35 @@ func UpdateClusterConfiguration(ctx context.Context, c client.Client, isDryRun, 
 		} else {
 			features = &clusterConfiguration.Status.ProfileResources[index].Features
 		}
-		return updateFeatureResources(ctx, c, clusterConfiguration, features, featureID, policyDeployed, chartDeployed)
+		for i := range *features {
+			if (*features)[i].FeatureID == featureID {
+				hasPrevSection = true
+				if len((*features)[i].Resources) > 0 {
+					prevResources = make([]configv1beta1.DeployedResource, len((*features)[i].Resources))
+					copy(prevResources, (*features)[i].Resources)
+				}
+				break
+			}
+		}
+		toWrite := policyDeployed
+		if mergeWithPrev && len(prevResources) > 0 {
+			toWrite = mergeDeployedResources(prevResources, policyDeployed)
+		}
+		updated, updErr := updateFeatureResources(ctx, c, clusterConfiguration, features, featureID, toWrite, chartDeployed)
+		if updErr != nil {
+			return updErr
+		}
+		if updated {
+			RecordClusterConfiguration(c, clusterConfiguration)
+		} else {
+			// When the status write was skipped (both prev and new empty), prev came from an
+			// unvalidated read; do not claim hasPrevSection so callers stay conservative.
+			hasPrevSection = false
+		}
+		return nil
 	})
 
-	return err
+	return prevResources, hasPrevSection, err
 }
 
 func getClusterConfigurationName(clusterName string, clusterType libsveltosv1beta1.ClusterType) string {
@@ -188,7 +333,7 @@ func getClusterConfigurationName(clusterName string, clusterType libsveltosv1bet
 func updateFeatureResources(ctx context.Context, c client.Client,
 	clusterConfiguration *configv1beta1.ClusterConfiguration, features *[]configv1beta1.Feature,
 	featureID libsveltosv1beta1.FeatureID, policyDeployed []configv1beta1.DeployedResource,
-	chartDeployed []configv1beta1.Chart) error {
+	chartDeployed []configv1beta1.Chart) (bool, error) {
 
 	isPresent := false
 	for i := range *features {
@@ -196,7 +341,7 @@ func updateFeatureResources(ctx context.Context, c client.Client,
 			if len(policyDeployed) == 0 && len(chartDeployed) == 0 &&
 				len((*features)[i].Resources) == 0 &&
 				len((*features)[i].Charts) == 0 {
-				return nil
+				return false, nil
 			}
 			if policyDeployed != nil {
 				(*features)[i].Resources = policyDeployed
@@ -211,7 +356,7 @@ func updateFeatureResources(ctx context.Context, c client.Client,
 
 	if !isPresent {
 		if len(policyDeployed) == 0 && len(chartDeployed) == 0 {
-			return nil
+			return false, nil
 		}
 		if *features == nil {
 			*features = make([]configv1beta1.Feature, 0)
@@ -222,5 +367,8 @@ func updateFeatureResources(ctx context.Context, c client.Client,
 		)
 	}
 
-	return c.Status().Update(ctx, clusterConfiguration)
+	if err := c.Status().Update(ctx, clusterConfiguration); err != nil {
+		return false, err
+	}
+	return true, nil
 }

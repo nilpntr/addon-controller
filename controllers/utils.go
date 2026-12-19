@@ -43,6 +43,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	"github.com/projectsveltos/addon-controller/pkg/k8scache"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
@@ -219,12 +220,21 @@ func isCluterSummaryProvisioned(clusterSumary *configv1beta1.ClusterSummary) boo
 func isNamespaced(ctx context.Context, r *unstructured.Unstructured, clusterNamespace, clusterName string,
 	clusterType libsveltosv1beta1.ClusterType, deployingToMgmtCluster bool, logger logr.Logger,
 ) (bool, error) {
+	return isNamespacedWithEntry(ctx, r, clusterNamespace, clusterName, clusterType, deployingToMgmtCluster, nil, logger)
+}
+
+func isNamespacedWithEntry(ctx context.Context, r *unstructured.Unstructured, clusterNamespace, clusterName string,
+	clusterType libsveltosv1beta1.ClusterType, deployingToMgmtCluster bool, cacheEntry *k8scache.Entry, logger logr.Logger,
+) (bool, error) {
 
 	gvk := r.GroupVersionKind()
 	var mapper *restmapper.DeferredDiscoveryRESTMapper
 	var err error
+	useCacheEntry := !deployingToMgmtCluster && cacheEntry != nil
 	if deployingToMgmtCluster {
 		mapper = getManagementClusterMapper()
+	} else if useCacheEntry {
+		mapper = cacheEntry.Mapper
 	} else {
 		cacheMgr := clustercache.GetManager()
 		mapper, err = cacheMgr.GetMapper(ctx, getManagementClusterClient(), clusterNamespace,
@@ -247,7 +257,6 @@ func isNamespaced(ctx context.Context, r *unstructured.Unstructured, clusterName
 	}
 
 	// 2. RETRY LOOP: Give it 3 attempts with increasing wait times
-	// Total wait time: 1s + 2s + 3s = 6 seconds.
 	for i := range 3 {
 		// Log that we are attempting a refresh
 		logger.V(logs.LogInfo).Info(fmt.Sprintf("GVK %s not found, refreshing discovery (attempt %d)", gvk.String(), i+1))
@@ -256,6 +265,8 @@ func isNamespaced(ctx context.Context, r *unstructured.Unstructured, clusterName
 		if deployingToMgmtCluster {
 			invalidateManagementClusterCachedDiscover()
 			resetManagementClusterMapper()
+		} else if useCacheEntry {
+			cacheEntry.ForceResetDiscovery()
 		} else {
 			cacheMgr := clustercache.GetManager()
 			cacheMgr.InvalidateDiscoveryClient(clusterNamespace, clusterName, clusterType)

@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -125,35 +126,37 @@ func fetchTemplateResourceRefs(ctx context.Context, clusterSummary *configv1beta
 		return nil, nil
 	}
 
+	refs := clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs
+	if len(refs) == 0 {
+		return map[string]*unstructured.Unstructured{}, nil
+	}
+
 	restConfig := getReferenceConfig(clusterSummary)
 
-	result := make(map[string]*unstructured.Unstructured)
-	for i := range clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs {
-		ref := clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs[i]
+	fetchOne := func(ref configv1beta1.TemplateResourceRef) (*unstructured.Unstructured, bool, error) {
 		var err error
 		ref.Resource.Namespace, err = getTemplateResourceNamespace(ctx, clusterSummary, &ref)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		ref.Resource.Name, err = getTemplateResourceName(ctx, clusterSummary, &ref)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
-		var u *unstructured.Unstructured
-		u, err = fetchCachedTemplateResource(ctx, restConfig, ref.Resource.GroupVersionKind(),
+		u, err := fetchCachedTemplateResource(ctx, restConfig, ref.Resource.GroupVersionKind(),
 			ref.Resource.Namespace, ref.Resource.Name)
 		if err != nil {
 			if apierrors.IsNotFound(err) && ref.Optional {
-				continue
+				return nil, false, nil
 			}
 			if apierrors.IsNotFound(err) {
 				// Wrap with a descriptive message so callers can surface a clear failure.
 				// Use %w so apierrors.IsNotFound still returns true for existing callers.
-				return nil, fmt.Errorf("referenced resource: %s %s/%s does not exist: %w",
+				return nil, false, fmt.Errorf("referenced resource: %s %s/%s does not exist: %w",
 					ref.Resource.Kind, ref.Resource.Namespace, ref.Resource.Name, err)
 			}
-			return nil, err
+			return nil, false, err
 		}
 
 		if len(ref.WatchFields) > 0 {
@@ -165,8 +168,49 @@ func fetchTemplateResourceRefs(ctx context.Context, clusterSummary *configv1beta
 			unstructured.RemoveNestedField(u.Object, "metadata", "resourceVersion")
 			unstructured.RemoveNestedField(u.Object, "metadata", "managedFields")
 		}
+		return u, true, nil
+	}
 
-		result[ref.Identifier] = u
+	result := make(map[string]*unstructured.Unstructured, len(refs))
+	if len(refs) == 1 {
+		u, ok, err := fetchOne(refs[0])
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			result[refs[0].Identifier] = u
+		}
+		return result, nil
+	}
+
+	type fetchRes struct {
+		obj *unstructured.Unstructured
+		ok  bool
+		err error
+	}
+	const maxParallelRefs = 16
+	out := make([]fetchRes, len(refs))
+	sem := make(chan struct{}, min(maxParallelRefs, len(refs)))
+	var wg sync.WaitGroup
+	for i := range refs {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, ref configv1beta1.TemplateResourceRef) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			u, ok, err := fetchOne(ref)
+			out[idx] = fetchRes{obj: u, ok: ok, err: err}
+		}(i, refs[i])
+	}
+	wg.Wait()
+
+	for i := range out {
+		if out[i].err != nil {
+			return nil, out[i].err
+		}
+		if out[i].ok {
+			result[refs[i].Identifier] = out[i].obj
+		}
 	}
 
 	return result, nil

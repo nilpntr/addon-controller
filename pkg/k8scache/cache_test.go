@@ -18,6 +18,7 @@ package k8scache_test
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -159,5 +160,105 @@ func TestIdleTTLEvictionForRotatedTokens(t *testing.T) {
 	}
 	if got := c.Len(); got != 0 {
 		t.Fatalf("expected empty cache after EvictExpired, got %d", got)
+	}
+}
+
+type opaqueWrapperTransport struct {
+	base http.RoundTripper
+}
+
+func (o *opaqueWrapperTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return o.base.RoundTrip(req)
+}
+
+func TestSelfEvictOn401AndKeepOn403(t *testing.T) {
+	var statusCode atomic.Int32
+	statusCode.Store(http.StatusOK)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(int(statusCode.Load()))
+	}))
+	defer srv.Close()
+
+	c := k8scache.NewCache()
+	var outerWrapped atomic.Int32
+	cfg := &rest.Config{
+		Host:        srv.URL,
+		BearerToken: "tok-eks",
+		WrapTransport: func(rt http.RoundTripper) http.RoundTripper {
+			outerWrapped.Add(1)
+			return &opaqueWrapperTransport{base: rt}
+		},
+	}
+
+	e1, err := c.Get(cfg)
+	if err != nil {
+		t.Fatalf("Get e1: %v", err)
+	}
+	if c.Len() != 1 {
+		t.Fatalf("expected 1 cached entry, got %d", c.Len())
+	}
+
+	// 403 Forbidden (tenant RBAC denial) must NOT evict the cached entry.
+	statusCode.Store(http.StatusForbidden)
+	resp, err := e1.HTTPClient.Get(srv.URL + "/api/v1/secrets")
+	if err != nil {
+		t.Fatalf("GET 403: %v", err)
+	}
+	resp.Body.Close()
+	if c.Len() != 1 {
+		t.Fatalf("expected 403 to keep cached entry, got Len=%d", c.Len())
+	}
+
+	// 401 Unauthorized (expired EKS token) MUST self-evict immediately.
+	statusCode.Store(http.StatusUnauthorized)
+	resp, err = e1.HTTPClient.Get(srv.URL + "/api/v1/configmaps")
+	if err != nil {
+		t.Fatalf("GET 401: %v", err)
+	}
+	resp.Body.Close()
+	if c.Len() != 0 {
+		t.Fatalf("expected 401 to self-evict cached entry, got Len=%d", c.Len())
+	}
+
+	// Subsequent Get builds a brand-new Entry.
+	statusCode.Store(http.StatusOK)
+	e2, err := c.Get(cfg)
+	if err != nil {
+		t.Fatalf("Get e2: %v", err)
+	}
+	if e2 == e1 {
+		t.Fatal("expected fresh Entry after 401 self-eviction")
+	}
+
+	// A delayed 401 on the already-evicted e1 must NOT evict the newer e2.
+	statusCode.Store(http.StatusUnauthorized)
+	resp, err = e1.HTTPClient.Get(srv.URL + "/api/v1/configmaps")
+	if err != nil {
+		t.Fatalf("delayed GET 401 on e1: %v", err)
+	}
+	resp.Body.Close()
+	if c.Len() != 1 {
+		t.Fatalf("delayed 401 on stale e1 must not evict e2, got Len=%d", c.Len())
+	}
+}
+
+func TestKnownNamespacesCache(t *testing.T) {
+	c := k8scache.NewCache()
+	e, err := c.Get(&rest.Config{Host: "https://127.0.0.1:6443", BearerToken: "tok-ns"})
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+
+	if e.IsNamespaceKnown("default") {
+		t.Fatal("expected unknown namespace before mark")
+	}
+	e.MarkNamespaceKnown("default")
+	if !e.IsNamespaceKnown("default") {
+		t.Fatal("expected namespace to be known after mark")
+	}
+	e.ForgetNamespace("default")
+	if e.IsNamespaceKnown("default") {
+		t.Fatal("expected namespace to be forgotten")
 	}
 }

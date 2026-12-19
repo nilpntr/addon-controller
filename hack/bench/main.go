@@ -288,6 +288,9 @@ func main() {
 		}
 	}
 
+	// Opt-in RTL mothership-shaped benchmarks (run only when explicitly named in -only).
+	runRTLBenchmarks(ctx, c, *benchNS, helmRepoURL, *numClusters, allowed, run)
+
 	report.TotalDurationMs = float64(time.Since(suiteStart).Nanoseconds()) / 1e6
 
 	// Give OTel batcher a moment to flush spans

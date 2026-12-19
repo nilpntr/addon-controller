@@ -1906,9 +1906,19 @@ func deployHelmChart(ctx context.Context, dCtx *deploymentContext,
 	kubeconfig string, registryOptions *registryClientOptions, logger logr.Logger,
 ) (*releaseInfo, *configv1beta1.ReleaseReport, error) {
 
+	// Reuse one Helm action.Configuration across getReleaseInfo + install/upgrade/uninstall/tests
+	// for this chart invocation, avoiding duplicate KubeClient + RegistryClient initialization.
+	enableCache := getEnableClientCacheValue(instantiatedChart.Options)
+	sharedActionCfg, initErr := actionConfigInit(ctx, instantiatedChart.ReleaseNamespace,
+		kubeconfig, registryOptions, enableCache)
+	if initErr != nil {
+		return nil, nil, initErr
+	}
+	ctx = withActionConfig(ctx, instantiatedChart.ReleaseNamespace, enableCache, registryOptions, sharedActionCfg)
+
 	currentRelease, err := getReleaseInfo(ctx, instantiatedChart.ReleaseName,
 		instantiatedChart.ReleaseNamespace, kubeconfig, registryOptions,
-		getEnableClientCacheValue(instantiatedChart.Options))
+		enableCache)
 	if err != nil && !errors.Is(err, driver.ErrReleaseNotFound) {
 		return nil, nil, err
 	}
@@ -3178,8 +3188,37 @@ func newRegistryClientWithTLS(certFile, keyFile, caFile string, insecureSkipTLSv
 	return registryClient, nil
 }
 
+type contextKeyActionConfig struct{}
+
+type cachedActionConfig struct {
+	namespace         string
+	enableClientCache bool
+	registryOptions   *registryClientOptions
+	cfg               *action.Configuration
+}
+
+func withActionConfig(ctx context.Context, namespace string, enableClientCache bool,
+	registryOptions *registryClientOptions, cfg *action.Configuration) context.Context {
+
+	return context.WithValue(ctx, contextKeyActionConfig{}, &cachedActionConfig{
+		namespace:         namespace,
+		enableClientCache: enableClientCache,
+		registryOptions:   registryOptions,
+		cfg:               cfg,
+	})
+}
+
 func actionConfigInit(ctx context.Context, namespace, kubeconfig string, registryOptions *registryClientOptions,
 	enableClientCache bool) (res *action.Configuration, retErr error) {
+	if cached, ok := ctx.Value(contextKeyActionConfig{}).(*cachedActionConfig); ok &&
+		cached != nil &&
+		cached.namespace == namespace &&
+		cached.enableClientCache == enableClientCache &&
+		cached.registryOptions == registryOptions &&
+		cached.cfg != nil {
+		return cached.cfg, nil
+	}
+
 	ctx, span := sveltosotel.StartSpan(ctx, "helm.action_config_init",
 		attribute.String("helm.namespace", namespace))
 	defer func() { sveltosotel.EndSpan(span, retErr) }()
@@ -3232,8 +3271,11 @@ func getCurrentRelease(ctx context.Context, releaseName, releaseNamespace, kubec
 		return nil, err
 	}
 
-	statusObject := action.NewStatus(actionConfig)
-	r, err := statusObject.Run(releaseName)
+	// Use action.NewGet instead of action.NewStatus: Status.Run parses the entire release
+	// manifest through cli-runtime and issues live GETs for every Kubernetes object in the
+	// chart just to populate rel.Info.Resources, which Sveltos never reads.
+	getObject := action.NewGet(actionConfig)
+	r, err := getObject.Run(releaseName)
 	if err != nil {
 		return nil, err
 	}
@@ -3307,8 +3349,8 @@ func recoverRelease(ctx context.Context, clusterSummary *configv1beta1.ClusterSu
 		return err
 	}
 
-	statusObject := action.NewStatus(actionConfig)
-	r, err := statusObject.Run(requestedChart.ReleaseName)
+	getObject := action.NewGet(actionConfig)
+	r, err := getObject.Run(requestedChart.ReleaseName)
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") {
 			return nil
@@ -3878,6 +3920,7 @@ func updateStatusForNonReferencedHelmReleases(ctx context.Context, c client.Clie
 	}
 
 	currentClusterSummary := &configv1beta1.ClusterSummary{}
+	minRV, _ := strconv.ParseUint(dCtx.clusterSummary.ResourceVersion, 10, 64)
 	attempt := 0
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		reader := client.Reader(c)
@@ -3889,6 +3932,17 @@ func updateStatusForNonReferencedHelmReleases(ctx context.Context, c client.Clie
 			types.NamespacedName{Namespace: dCtx.clusterSummary.Namespace, Name: dCtx.clusterSummary.Name}, currentClusterSummary)
 		if err != nil {
 			return err
+		}
+		// If the informer cache has not yet observed the preceding write from
+		// updateStatusForReferencedHelmReleases, refresh live so inMemoryFailure is not dropped.
+		if attempt == 1 && minRV > 0 {
+			if curRV, _ := strconv.ParseUint(currentClusterSummary.ResourceVersion, 10, 64); curRV < minRV {
+				if liveErr := liveReaderFor(c).Get(ctx,
+					types.NamespacedName{Namespace: dCtx.clusterSummary.Namespace, Name: dCtx.clusterSummary.Name},
+					currentClusterSummary); liveErr != nil {
+					return liveErr
+				}
+			}
 		}
 
 		helmReleaseSummaries := make([]configv1beta1.HelmChartSummary, 0, len(currentClusterSummary.Status.HelmReleaseSummaries))
@@ -4173,8 +4227,8 @@ func collectResourcesFromManagedHelmChartsForDriftDetection(ctx context.Context,
 				return nil, err
 			}
 
-			statusObject := action.NewStatus(actionConfig)
-			rawResults, err := statusObject.Run(instantiatedChart.ReleaseName)
+			getObject := action.NewGet(actionConfig)
+			rawResults, err := getObject.Run(instantiatedChart.ReleaseName)
 			if err != nil {
 				return nil, err
 			}
@@ -4952,8 +5006,8 @@ func runHelmTests(ctx context.Context, requestedChart *configv1beta1.HelmChart, 
 	// Log which test hooks will be executed so operators can observe what is about to run.
 	// Note: test pods with hook-delete-policy "hook-succeeded" are removed immediately on
 	// success, so they may never be visible on the cluster even when tests pass.
-	statusObject := action.NewStatus(actionConfig)
-	rawRelease, statusErr := statusObject.Run(requestedChart.ReleaseName)
+	getObject := action.NewGet(actionConfig)
+	rawRelease, statusErr := getObject.Run(requestedChart.ReleaseName)
 	if statusErr == nil {
 		if rel, ok := rawRelease.(*releasev1.Release); ok {
 			var testHookNames []string
@@ -4999,7 +5053,13 @@ func getHelmInstallClient(ctx context.Context, requestedChart *configv1beta1.Hel
 	registryOptions *registryClientOptions, patches []libsveltosv1beta1.Patch, templateOnly bool, logger logr.Logger,
 ) (*action.Install, error) {
 
-	actionConfig, err := actionConfigInit(ctx, requestedChart.ReleaseNamespace, kubeconfig, registryOptions,
+	initCtx := ctx
+	if templateOnly {
+		// Helm v4 DryRunClient mutates actionConfig.KubeClient and Releases in place;
+		// never reuse a shared action.Configuration for template-only rendering.
+		initCtx = context.WithValue(ctx, contextKeyActionConfig{}, (*cachedActionConfig)(nil))
+	}
+	actionConfig, err := actionConfigInit(initCtx, requestedChart.ReleaseNamespace, kubeconfig, registryOptions,
 		getEnableClientCacheValue(requestedChart.Options))
 	if err != nil {
 		return nil, err
@@ -5226,12 +5286,30 @@ func updateValueHashOnHelmChartSummary(ctx context.Context, requestedChart *conf
 		return err
 	}
 
+	minRV, _ := strconv.ParseUint(dCtx.clusterSummary.ResourceVersion, 10, 64)
+	attempt := 0
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		reader := client.Reader(c)
+		if attempt > 0 {
+			reader = liveReaderFor(c)
+		}
+		attempt++
 		currentClusterSummary := &configv1beta1.ClusterSummary{}
-		getErr := c.Get(ctx,
+		getErr := reader.Get(ctx,
 			types.NamespacedName{Namespace: dCtx.clusterSummary.Namespace, Name: dCtx.clusterSummary.Name}, currentClusterSummary)
 		if getErr != nil {
 			return getErr
+		}
+		// Refresh live on attempt 1 if informer cache is behind the preceding status write
+		// (e.g. updateStatusForReferencedHelmReleases), preventing silent drops or Conflict latching.
+		if attempt == 1 && minRV > 0 {
+			if curRV, _ := strconv.ParseUint(currentClusterSummary.ResourceVersion, 10, 64); curRV < minRV {
+				if liveErr := liveReaderFor(c).Get(ctx,
+					types.NamespacedName{Namespace: dCtx.clusterSummary.Namespace, Name: dCtx.clusterSummary.Name},
+					currentClusterSummary); liveErr != nil {
+					return liveErr
+				}
+			}
 		}
 
 		// Correct a Conflict left over from the start of this pass, but only while this
@@ -5245,11 +5323,16 @@ func updateValueHashOnHelmChartSummary(ctx context.Context, requestedChart *conf
 		isManager := dCtx.clusterSummary.Spec.ClusterProfileSpec.SyncMode != configv1beta1.SyncModeDryRun &&
 			chartManager.CanManageChart(dCtx.clusterSummary, requestedChart)
 
+		before := make([]configv1beta1.HelmChartSummary, len(currentClusterSummary.Status.HelmReleaseSummaries))
+		for i := range currentClusterSummary.Status.HelmReleaseSummaries {
+			currentClusterSummary.Status.HelmReleaseSummaries[i].DeepCopyInto(&before[i])
+		}
+		found := false
 		for i := range currentClusterSummary.Status.HelmReleaseSummaries {
 			rs := &currentClusterSummary.Status.HelmReleaseSummaries[i]
 			if rs.ReleaseName == requestedChart.ReleaseName &&
 				rs.ReleaseNamespace == requestedChart.ReleaseNamespace {
-
+				found = true
 				rs.ValuesHash = valuesHash
 				rs.PatchesHash = patchesHash
 				recordHelmChartApply(rs, currentRelease)
@@ -5259,6 +5342,12 @@ func updateValueHashOnHelmChartSummary(ctx context.Context, requestedChart *conf
 				}
 				setResolvedHelmChartIdentity(ctx, c, dCtx.clusterSummary, rs, requestedChart, currentRelease, logger)
 			}
+		}
+
+		// Only skip the status write when the chart entry was actually matched and unchanged
+		// against a fresh copy.
+		if found && reflect.DeepEqual(before, currentClusterSummary.Status.HelmReleaseSummaries) {
+			return nil
 		}
 
 		return c.Status().Update(ctx, currentClusterSummary)

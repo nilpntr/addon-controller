@@ -27,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
@@ -46,9 +47,18 @@ import (
 )
 
 const (
-	driftDetectionInMgtmCluster = "driftDetectionInMgtmCluster"
-	configurationHash           = "configurationHash"
+	driftDetectionInMgtmCluster    = "driftDetectionInMgtmCluster"
+	configurationHash              = "configurationHash"
+	wasPreviouslyProvisionedOption = "wasPreviouslyProvisioned"
 )
+
+func wasPreviouslyProvisioned(o deployer.Options) bool {
+	if o.HandlerOptions == nil {
+		return false
+	}
+	v, _ := o.HandlerOptions[wasPreviouslyProvisionedOption].(bool)
+	return v
+}
 
 // asyncPendingError marks normal asynchronous deployer states (queued / in-progress)
 // so ClusterSummaryReconciler does not apply failure backoff or cooldown lockouts while
@@ -159,6 +169,10 @@ func (r *ClusterSummaryReconciler) deployFeature(ctx context.Context, clusterSum
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("configuration has changed. Current %x. Previous %x",
 			currentHash, storedHash))
 		clusterSummaryScope.ResetConsecutiveFailures(f.id)
+		r.clearDeployerFailureBackoff(types.NamespacedName{
+			Namespace: clusterSummary.Namespace,
+			Name:      clusterSummary.Name,
+		})
 	}
 
 	isPullMode, err := clusterproxy.IsClusterInPullMode(ctx, r.Client, clusterSummary.Spec.ClusterNamespace,
@@ -181,6 +195,9 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 	f feature, isPullMode, isConfigSame bool, currentHash []byte, logger logr.Logger) error {
 
 	clusterSummary := clusterSummaryScope.ClusterSummary
+	existingFSBefore := getFeatureSummaryForFeatureID(clusterSummary, f.id)
+	wasPrevProvisioned := existingFSBefore != nil &&
+		existingFSBefore.Status == libsveltosv1beta1.FeatureStatusProvisioned
 
 	var deployerStatus *libsveltosv1beta1.FeatureStatus
 	var deployerError error
@@ -272,6 +289,9 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 		options.HandlerOptions[driftDetectionInMgtmCluster] = annotationValueOk
 	}
 	options.HandlerOptions[configurationHash] = currentHash
+	if wasPrevProvisioned {
+		options.HandlerOptions[wasPreviouslyProvisionedOption] = true
+	}
 	if clusterSummaryScope.IsContinuousWithDriftDetection() || clusterSummaryScope.IsDryRunSync() {
 		options.HandlerOptions[fastdeployer.ForceRedeployOption] = true
 	}

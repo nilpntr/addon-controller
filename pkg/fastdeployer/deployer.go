@@ -91,9 +91,11 @@ type FastDeployer struct {
 	features   map[string]struct{}
 
 	// Two FIFO queues with head-compaction to avoid retaining backing arrays.
-	fastQueue []*requestParams
-	slowQueue []*requestParams
-	fastBurst int
+	fastQueue      []*requestParams
+	slowQueue      []*requestParams
+	fastBurst      int
+	slowInProgress int
+	maxSlowWorkers int
 
 	onCompleteMu sync.RWMutex
 	onComplete   CompletionCallback
@@ -106,14 +108,25 @@ func New(ctx context.Context, logger logr.Logger, c client.Client, numWorkers in
 	if numWorkers < 1 {
 		numWorkers = 1
 	}
+	// Reserve 25% of workers for the fast lane (Resources/Kustomize) when numWorkers >= 4
+	// so bursts of slow Helm installs/upgrades cannot head-of-line block fast deploys.
+	maxSlow := numWorkers
+	if numWorkers >= 4 {
+		reservedFast := numWorkers / 4
+		if reservedFast < 1 {
+			reservedFast = 1
+		}
+		maxSlow = numWorkers - reservedFast
+	}
 	d := &FastDeployer{
-		log:        logger,
-		client:     c,
-		dirty:      make(map[string]*requestParams),
-		inProgress: make(map[string]*requestParams),
-		queued:     make(map[string]*requestParams),
-		results:    make(map[string]error),
-		features:   make(map[string]struct{}),
+		log:            logger,
+		client:         c,
+		dirty:          make(map[string]*requestParams),
+		inProgress:     make(map[string]*requestParams),
+		queued:         make(map[string]*requestParams),
+		results:        make(map[string]error),
+		features:       make(map[string]struct{}),
+		maxSlowWorkers: maxSlow,
 	}
 	d.cond = sync.NewCond(&d.mu)
 
@@ -209,12 +222,18 @@ func popQueueSlice(q *[]*requestParams, queued map[string]*requestParams) *reque
 	return nil
 }
 
+func (d *FastDeployer) canPopSlowLocked() bool {
+	return len(d.slowQueue) > 0 && d.slowInProgress < d.maxSlowWorkers
+}
+
 func (d *FastDeployer) popLocked() *requestParams {
 	// Weighted fairness: serve slowQueue at least once every fastBurstLimit fast pops
-	// when slowQueue has work, while keeping Resources/Kustomize low-latency.
-	if len(d.slowQueue) > 0 && (len(d.fastQueue) == 0 || d.fastBurst >= fastBurstLimit) {
+	// when slowQueue has work and is within maxSlowWorkers, while keeping fast-lane
+	// workers immediately available for Resources/Kustomize under Helm bursts.
+	if d.canPopSlowLocked() && (len(d.fastQueue) == 0 || d.fastBurst >= fastBurstLimit) {
 		if req := popQueueSlice(&d.slowQueue, d.queued); req != nil {
 			d.fastBurst = 0
+			d.slowInProgress++
 			return req
 		}
 	}
@@ -226,9 +245,10 @@ func (d *FastDeployer) popLocked() *requestParams {
 			return req
 		}
 	}
-	if len(d.slowQueue) > 0 {
+	if d.canPopSlowLocked() {
 		if req := popQueueSlice(&d.slowQueue, d.queued); req != nil {
 			d.fastBurst = 0
+			d.slowInProgress++
 			return req
 		}
 	}
@@ -414,6 +434,12 @@ func (d *FastDeployer) storeResult(req *requestParams, err error) bool {
 	defer d.mu.Unlock()
 
 	delete(d.inProgress, req.key)
+	if isSlowFeature(req.featureID) {
+		d.slowInProgress--
+		if len(d.slowQueue) > 0 {
+			d.cond.Signal()
+		}
+	}
 
 	if dirtyReq, isDirty := d.dirty[req.key]; isDirty {
 		delete(d.dirty, req.key)

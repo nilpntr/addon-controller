@@ -234,3 +234,53 @@ func TestFastDeployerForceRedeployBypassesSameHashDedupe(t *testing.T) {
 		t.Fatalf("expected ForceRedeployOption to execute 2 runs, got %d", runs2.Load())
 	}
 }
+
+func TestFastLaneNotBlockedBySlowHelmBurst(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// With 4 workers, 1 worker is reserved for fast-lane (Resources/Kustomize) so 4+ slow
+	// Helm jobs cannot occupy all workers and stall a fast deploy.
+	d := fastdeployer.New(ctx, logr.Discard(), nil, 4)
+	_ = d.RegisterFeatureID(string(libsveltosv1beta1.FeatureHelm))
+	_ = d.RegisterFeatureID(string(libsveltosv1beta1.FeatureResources))
+
+	slowStarted := make(chan struct{}, 6)
+	releaseSlow := make(chan struct{})
+	fastDone := make(chan struct{}, 1)
+
+	slowHandler := func(_ context.Context, _ client.Client, _, _, _, _ string, _ libsveltosv1beta1.ClusterType, _ deployer.Options, _ logr.Logger) error {
+		slowStarted <- struct{}{}
+		<-releaseSlow
+		return nil
+	}
+	fastHandler := func(_ context.Context, _ client.Client, _, _, _, _ string, _ libsveltosv1beta1.ClusterType, _ deployer.Options, _ logr.Logger) error {
+		fastDone <- struct{}{}
+		return nil
+	}
+
+	for i := 0; i < 6; i++ {
+		_ = d.Deploy(ctx, "ns", "c", "helm-"+string(rune('a'+i)), string(libsveltosv1beta1.FeatureHelm),
+			libsveltosv1beta1.ClusterTypeSveltos, false, slowHandler, nil, deployer.Options{})
+	}
+	// Wait until all 3 slow-allowed workers are occupied.
+	for i := 0; i < 3; i++ {
+		select {
+		case <-slowStarted:
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for slow job %d to start", i)
+		}
+	}
+
+	// Fast job must run immediately on the reserved fast-lane worker even while slow jobs are blocked.
+	_ = d.Deploy(ctx, "ns", "c", "fast-cm", string(libsveltosv1beta1.FeatureResources),
+		libsveltosv1beta1.ClusterTypeSveltos, false, fastHandler, nil, deployer.Options{})
+	select {
+	case <-fastDone:
+	case <-time.After(300 * time.Millisecond):
+		close(releaseSlow)
+		t.Fatal("fast-lane job was head-of-line blocked by slow Helm jobs")
+	}
+
+	close(releaseSlow)
+}

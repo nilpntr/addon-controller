@@ -220,9 +220,10 @@ func (r *ClusterSummaryReconciler) requeueClusterSummaryForACluster(
 
 	clusterInfo := getKeyFromObject(r.Scheme, cluster)
 	if !cluster.GetDeletionTimestamp().IsZero() {
+		clusterType := clusterproxy.GetClusterType(clusterInfo)
 		cacheMgr := clustercache.GetManager()
-		cacheMgr.RemoveCluster(cluster.GetNamespace(), cluster.GetName(),
-			clusterproxy.GetClusterType(clusterInfo))
+		cacheMgr.RemoveCluster(cluster.GetNamespace(), cluster.GetName(), clusterType)
+		clearRemoteReloaderAbsentForCluster(cluster.GetNamespace(), cluster.GetName(), clusterType)
 	}
 
 	r.PolicyMux.Lock()

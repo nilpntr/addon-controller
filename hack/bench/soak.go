@@ -50,24 +50,24 @@ type PprofSample struct {
 }
 
 type SoakReport struct {
-	Label             string         `json:"label"`
-	DurationSec       float64        `json:"durationSec"`
-	Clusters          int            `json:"clusters"`
-	FanoutCycles      int64          `json:"fanoutCycles"`
-	RaceDeleteCycles  int64          `json:"raceDeleteCycles"`
-	RaceDeleteMaxMs   float64        `json:"raceDeleteMaxMs"`
-	WorkloadCycles    int64          `json:"workloadCycles"`
-	MultiTenantCycles int64          `json:"multiTenantCycles"`
-	SecretTouchCycles int64          `json:"secretTouchCycles"`
-	Errors            []string       `json:"errors"`
-	LeakedSummaries   int            `json:"leakedSummaries"`
-	LeakedConfigMaps  int            `json:"leakedConfigMaps"`
-	BaselineSample    *PprofSample   `json:"baselineSample,omitempty"`
-	PeakGoroutines    int            `json:"peakGoroutines"`
-	PeakHeapAllocMB   float64        `json:"peakHeapAllocMB"`
-	FinalSample       *PprofSample   `json:"finalSample,omitempty"`
-	Samples           []PprofSample  `json:"samples"`
-	Passed            bool           `json:"passed"`
+	Label             string        `json:"label"`
+	DurationSec       float64       `json:"durationSec"`
+	Clusters          int           `json:"clusters"`
+	FanoutCycles      int64         `json:"fanoutCycles"`
+	RaceDeleteCycles  int64         `json:"raceDeleteCycles"`
+	RaceDeleteMaxMs   float64       `json:"raceDeleteMaxMs"`
+	WorkloadCycles    int64         `json:"workloadCycles"`
+	MultiTenantCycles int64         `json:"multiTenantCycles"`
+	SecretTouchCycles int64         `json:"secretTouchCycles"`
+	Errors            []string      `json:"errors"`
+	LeakedSummaries   int           `json:"leakedSummaries"`
+	LeakedConfigMaps  int           `json:"leakedConfigMaps"`
+	BaselineSample    *PprofSample  `json:"baselineSample,omitempty"`
+	PeakGoroutines    int           `json:"peakGoroutines"`
+	PeakHeapAllocMB   float64       `json:"peakHeapAllocMB"`
+	FinalSample       *PprofSample  `json:"finalSample,omitempty"`
+	Samples           []PprofSample `json:"samples"`
+	Passed            bool          `json:"passed"`
 }
 
 var (
@@ -482,10 +482,10 @@ data:
 						},
 					}
 					if err := upsert(opCtx, c, cm, func(e client.Object) {
-				cur := e.(*corev1.ConfigMap)
-				cur.Annotations = cm.Annotations
-				cur.Data = cm.Data
-			}); err != nil {
+						cur := e.(*corev1.ConfigMap)
+						cur.Annotations = cm.Annotations
+						cur.Data = cm.Data
+					}); err != nil {
 						recordErr("mt-cm", err)
 						return
 					}

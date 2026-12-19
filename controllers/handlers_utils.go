@@ -370,8 +370,16 @@ func adjustNamespace(ctx context.Context, policy *unstructured.Unstructured,
 	clusterNamespace, clusterName string, clusterType libsveltosv1beta1.ClusterType,
 	deployingToMgmtCluster bool, logger logr.Logger) error {
 
-	isResourceNamespaced, err := isNamespaced(ctx, policy, clusterNamespace, clusterName, clusterType,
-		deployingToMgmtCluster, logger)
+	return adjustNamespaceWithEntry(ctx, policy, clusterNamespace, clusterName, clusterType,
+		deployingToMgmtCluster, nil, logger)
+}
+
+func adjustNamespaceWithEntry(ctx context.Context, policy *unstructured.Unstructured,
+	clusterNamespace, clusterName string, clusterType libsveltosv1beta1.ClusterType,
+	deployingToMgmtCluster bool, cacheEntry *k8scache.Entry, logger logr.Logger) error {
+
+	isResourceNamespaced, err := isNamespacedWithEntry(ctx, policy, clusterNamespace, clusterName, clusterType,
+		deployingToMgmtCluster, cacheEntry, logger)
 	if err != nil {
 		return err
 	}
@@ -561,6 +569,7 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 		return nil, err
 	}
 
+	isDryRun := clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun
 	ensuredNamespaces := make(map[string]struct{})
 	ensureNS := func(ns string) error {
 		if skipNamespaceCreation || ns == "" {
@@ -569,9 +578,15 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 		if _, ok := ensuredNamespaces[ns]; ok {
 			return nil
 		}
-		if err := deployer.CreateNamespace(ctx, destClient,
-			clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun, ns); err != nil {
+		if !isDryRun && cacheEntry.IsNamespaceKnown(ns) {
+			ensuredNamespaces[ns] = struct{}{}
+			return nil
+		}
+		if err := deployer.CreateNamespace(ctx, destClient, isDryRun, ns); err != nil {
 			return err
+		}
+		if !isDryRun {
+			cacheEntry.MarkNamespaceKnown(ns)
 		}
 		ensuredNamespaces[ns] = struct{}{}
 		return nil
@@ -590,8 +605,8 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 			policy.GetKind(), policy.GetNamespace(), policy.GetName(), deployingToMgmtCluster)
 
 		if !alreadyEnsuredNS {
-			if err := adjustNamespace(ctx, policy, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
-				clusterSummary.Spec.ClusterType, deployingToMgmtCluster, logger); err != nil {
+			if err := adjustNamespaceWithEntry(ctx, policy, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
+				clusterSummary.Spec.ClusterType, deployingToMgmtCluster, cacheEntry, logger); err != nil {
 				if clusterSummary.Spec.ClusterProfileSpec.ContinueOnError {
 					res.errMsg = fmt.Sprintf("%v", err)
 					return res
@@ -692,6 +707,9 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 		}
 
 		if err != nil {
+			if apierrors.IsNotFound(err) && policy.GetNamespace() != "" {
+				cacheEntry.ForgetNamespace(policy.GetNamespace())
+			}
 			logger.Error(err, fmt.Sprintf("failed to deploy resource %s %s/%s",
 				policy.GetKind(), policy.GetNamespace(), policy.GetName()))
 			res.reports = recordResourceApplyError(res.reports, clusterSummary.Spec.ClusterProfileSpec.SyncMode, resource, err)
@@ -762,8 +780,8 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 		validParList := make([]*unstructured.Unstructured, 0, len(parList))
 		for _, p := range parList {
 			// Adjust namespace before validating and ensuring unique namespaces so we know the final target namespace.
-			if err := adjustNamespace(ctx, p, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
-				clusterSummary.Spec.ClusterType, deployingToMgmtCluster, logger); err != nil {
+			if err := adjustNamespaceWithEntry(ctx, p, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
+				clusterSummary.Spec.ClusterType, deployingToMgmtCluster, cacheEntry, logger); err != nil {
 				errorPrefix := fmt.Sprintf("deploying resource %s %s/%s (deploy to management cluster: %v) failed",
 					p.GetKind(), p.GetNamespace(), p.GetName(), deployingToMgmtCluster)
 				if clusterSummary.Spec.ClusterProfileSpec.ContinueOnError {
@@ -830,7 +848,7 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 				}
 			}
 		} else if len(validParList) > 1 {
-			const maxParallelApplies = 32
+			const maxParallelApplies = 64
 			results := make([]singleResult, len(validParList))
 			sem := make(chan struct{}, min(maxParallelApplies, len(validParList)))
 			var wg sync.WaitGroup
@@ -1882,6 +1900,53 @@ func getPrevDeployedResources(ctx context.Context, c client.Reader,
 	return nil, nil, false
 }
 
+// cleanDeployMarker tracks (ClusterSummary, featureID) pairs whose last deploy pass
+// completed cleanly with deployError == nil and stale cleanup completed or verified.
+// Requiring this process-local marker alongside ClusterConfiguration and wasProvisioned
+// prevents skipping stale cleanup after a failed pass whose status write was lost.
+type cleanDeployKey struct {
+	namespace string
+	name      string
+	featureID libsveltosv1beta1.FeatureID
+}
+
+var (
+	cleanDeployMu      sync.RWMutex
+	cleanDeployMarkers = make(map[cleanDeployKey]struct{})
+)
+
+func hasCleanDeployMarker(namespace, name string, featureID libsveltosv1beta1.FeatureID) bool {
+	cleanDeployMu.RLock()
+	_, ok := cleanDeployMarkers[cleanDeployKey{namespace: namespace, name: name, featureID: featureID}]
+	cleanDeployMu.RUnlock()
+	return ok
+}
+
+func markCleanDeployPass(namespace, name string, featureID libsveltosv1beta1.FeatureID) {
+	cleanDeployMu.Lock()
+	if len(cleanDeployMarkers) >= 16384 {
+		clear(cleanDeployMarkers)
+	}
+	cleanDeployMarkers[cleanDeployKey{namespace: namespace, name: name, featureID: featureID}] = struct{}{}
+	cleanDeployMu.Unlock()
+}
+
+func clearCleanDeployMarker(namespace, name string, featureID libsveltosv1beta1.FeatureID) {
+	cleanDeployMu.Lock()
+	delete(cleanDeployMarkers, cleanDeployKey{namespace: namespace, name: name, featureID: featureID})
+	cleanDeployMu.Unlock()
+}
+
+func clearCleanDeployMarkers(namespace, name string) {
+	cleanDeployMu.Lock()
+	for k := range cleanDeployMarkers {
+		if k.namespace == namespace && k.name == name {
+			delete(cleanDeployMarkers, k)
+		}
+	}
+	cleanDeployMu.Unlock()
+}
+
 // allPrevResourcesStillDeployed returns true if every resource in prev is present in currentReports.
 func allPrevResourcesStillDeployed(prev []configv1beta1.DeployedResource,
 	currentReports []libsveltosv1beta1.ResourceReport) bool {
@@ -2857,9 +2922,80 @@ func isReloaderEnabled(clusterSummary *configv1beta1.ClusterSummary) bool {
 	return clusterSummary.Spec.ClusterProfileSpec.Reloader && !getSveltosAgentDisabled()
 }
 
+type reloaderAbsentKey struct {
+	clusterNamespace string
+	clusterName      string
+	clusterType      libsveltosv1beta1.ClusterType
+	profileName      string
+	feature          libsveltosv1beta1.FeatureID
+}
+
+const reloaderAbsentTTL = 60 * time.Second
+
+var (
+	reloaderAbsentMu sync.RWMutex
+	reloaderAbsent   = make(map[reloaderAbsentKey]time.Time)
+)
+
+func isRemoteReloaderKnownAbsent(key reloaderAbsentKey) bool {
+	reloaderAbsentMu.RLock()
+	exp, ok := reloaderAbsent[key]
+	reloaderAbsentMu.RUnlock()
+	return ok && time.Now().Before(exp)
+}
+
+func markRemoteReloaderAbsent(key reloaderAbsentKey) {
+	now := time.Now()
+	reloaderAbsentMu.Lock()
+	if len(reloaderAbsent) >= 4096 {
+		for k, exp := range reloaderAbsent {
+			if !now.Before(exp) {
+				delete(reloaderAbsent, k)
+			}
+		}
+		if len(reloaderAbsent) >= 4096 {
+			clear(reloaderAbsent)
+		}
+	}
+	reloaderAbsent[key] = now.Add(reloaderAbsentTTL)
+	reloaderAbsentMu.Unlock()
+}
+
+func clearRemoteReloaderAbsent(key reloaderAbsentKey) {
+	reloaderAbsentMu.Lock()
+	delete(reloaderAbsent, key)
+	reloaderAbsentMu.Unlock()
+}
+
+func clearRemoteReloaderAbsentForCluster(clusterNamespace, clusterName string, clusterType libsveltosv1beta1.ClusterType) {
+	reloaderAbsentMu.Lock()
+	for k := range reloaderAbsent {
+		if k.clusterNamespace == clusterNamespace && k.clusterName == clusterName && k.clusterType == clusterType {
+			delete(reloaderAbsent, k)
+		}
+	}
+	reloaderAbsentMu.Unlock()
+}
+
 func updateReloaderWithDeployedResources(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
 	profileRef *corev1.ObjectReference, feature libsveltosv1beta1.FeatureID, resources []corev1.ObjectReference,
 	removeReloader bool, logger logr.Logger) error {
+
+	remoteKey := reloaderAbsentKey{
+		clusterNamespace: clusterSummary.Spec.ClusterNamespace,
+		clusterName:      clusterSummary.Spec.ClusterName,
+		clusterType:      clusterSummary.Spec.ClusterType,
+		profileName:      profileRef.Name,
+		feature:          feature,
+	}
+	if !getAgentInMgmtCluster() {
+		if removeReloader && isRemoteReloaderKnownAbsent(remoteKey) {
+			return nil
+		}
+		if !removeReloader {
+			clearRemoteReloaderAbsent(remoteKey)
+		}
+	}
 
 	reloaderClient, err := getReloaderClient(ctx, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 		clusterSummary.Spec.ClusterType, logger)
@@ -2870,6 +3006,10 @@ func updateReloaderWithDeployedResources(ctx context.Context, clusterSummary *co
 	if err := clusterops.UpdateReloaderWithDeployedResources(ctx, reloaderClient, profileRef, feature, resources,
 		removeReloader, logger); err != nil {
 		return err
+	}
+
+	if !getAgentInMgmtCluster() && removeReloader {
+		markRemoteReloaderAbsent(remoteKey)
 	}
 
 	if getAgentInMgmtCluster() {
