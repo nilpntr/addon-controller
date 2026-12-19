@@ -32,6 +32,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -204,6 +205,17 @@ func (e *Entry) GetAppliedState(key AppliedObjectKey) (AppliedObjectState, bool)
 	st, ok := e.appliedStates[key]
 	e.appliedMu.RUnlock()
 	return st, ok
+}
+
+// HasAppliedState reports whether key has a server-confirmed applied state on this Entry.
+func (e *Entry) HasAppliedState(key AppliedObjectKey) bool {
+	if e == nil {
+		return false
+	}
+	e.appliedMu.RLock()
+	st, ok := e.appliedStates[key]
+	e.appliedMu.RUnlock()
+	return ok && st.ResourceVersion != ""
 }
 
 // SetAppliedState records the last server-confirmed applied state for key on this Entry.
@@ -379,9 +391,8 @@ func (e *Entry) ForceResetDiscovery() {
 	e.lastReset = time.Now()
 }
 
-// PatchApplyMetadata sends a Server-Side Apply PATCH (application/apply-patch+yaml) and
-// decodes only metadata.uid and metadata.resourceVersion from the JSON response, avoiding
-// full unstructured map allocations (~24% CPU in production profiles).
+// PatchApplyMetadata sends a Server-Side Apply PATCH and decodes only
+// metadata.uid and metadata.resourceVersion from the response.
 func (e *Entry) PatchApplyMetadata(ctx context.Context, mapping *meta.RESTMapping,
 	namespace, name string, data []byte) (uid types.UID, resourceVersion string, err error) {
 	if e == nil || e.rawREST == nil || mapping == nil {
@@ -410,28 +421,29 @@ func (e *Entry) PatchApplyMetadata(ctx context.Context, mapping *meta.RESTMappin
 	}
 	segs = append(segs, mapping.Resource.Resource, name)
 
-	res := e.rawREST.Patch(types.ApplyPatchType).
+	rc, err := e.rawREST.Patch(types.ApplyPatchType).
 		AbsPath(segs...).
 		Param("fieldManager", "application/apply-patch").
 		Param("force", "true").
 		SetHeader("Accept", "application/json").
 		Body(data).
-		Do(ctx)
-	if err = res.Error(); err != nil {
-		return "", "", err
-	}
-	raw, err := res.Raw()
+		Stream(ctx)
 	if err != nil {
 		return "", "", err
 	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(rc, 64<<10))
+		_ = rc.Close()
+	}()
+	const maxPatchResponseBytes = 32 << 20
 	var metaResp struct {
 		Metadata struct {
 			UID             types.UID `json:"uid"`
 			ResourceVersion string    `json:"resourceVersion"`
 		} `json:"metadata"`
 	}
-	if unmarshalErr := json.Unmarshal(raw, &metaResp); unmarshalErr != nil {
-		return "", "", unmarshalErr
+	if decErr := json.NewDecoder(io.LimitReader(rc, maxPatchResponseBytes)).Decode(&metaResp); decErr != nil {
+		return "", "", decErr
 	}
 	if metaResp.Metadata.ResourceVersion == "" {
 		return "", "", errors.New("k8scache: empty resourceVersion in SSA patch response")

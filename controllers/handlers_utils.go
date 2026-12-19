@@ -718,6 +718,9 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 							RefNamespace:    refNS,
 							RefName:         refName,
 						})
+						if policy.GetKind() == namespaceKind {
+							cacheEntry.MarkNamespaceKnown(policy.GetName())
+						}
 						resource.LastAppliedTime = &metav1.Time{Time: time.Now()}
 						action := string(libsveltosv1beta1.NoResourceAction)
 						if updatedUID != prev.UID {
@@ -816,6 +819,9 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 					RefNamespace:    refNS,
 					RefName:         refName,
 				})
+				if policy.GetKind() == namespaceKind {
+					cacheEntry.MarkNamespaceKnown(policy.GetName())
+				}
 			}
 			resource.LastAppliedTime = &metav1.Time{Time: time.Now()}
 			if isDryRun {
@@ -854,16 +860,51 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 		return res
 	}
 
-	// Determine whether we can safely fan out non-CRD/non-Namespace resources concurrently:
-	// require >1 resource and no duplicate (GVK, namespace, name) keys in the parallel slice.
+	// CRDs apply sequentially first. Namespaces apply sequentially unless already
+	// applied by this exact owner and reference with an unchanged PolicyHash.
 	var seqList []*unstructured.Unstructured
 	var parList []*unstructured.Unstructured
+	ownerKindBatch := profile.GetObjectKind().GroupVersionKind().Kind
+	ownerNSBatch := profile.GetNamespace()
+	ownerNameBatch := profile.GetName()
+	ownerUIDBatch := profile.GetUID()
+	refKindBatch := referencedObject.GetObjectKind().GroupVersionKind().Kind
+	refNSBatch := referencedObject.Namespace
+	refNameBatch := referencedObject.Name
 	for i := range referencedUnstructured {
 		p := referencedUnstructured[i]
-		kind := p.GetKind()
-		if kind == customResourceDefinitionKind || kind == namespaceKind {
+		switch p.GetKind() {
+		case customResourceDefinitionKind:
 			seqList = append(seqList, p)
-		} else {
+		case namespaceKind:
+			canParNS := false
+			if !isDryRun && !forceRecreate && !deployer.HasForceRecreateAnnotation(p) &&
+				cacheEntry.IsNamespaceKnown(p.GetName()) {
+				nsKey := k8scache.AppliedObjectKey{
+					GVK:       p.GroupVersionKind(),
+					Namespace: p.GetNamespace(),
+					Name:      p.GetName(),
+				}
+				if prev, ok := cacheEntry.GetAppliedState(nsKey); ok &&
+					prev.ResourceVersion != "" &&
+					prev.OwnerKind == ownerKindBatch &&
+					prev.OwnerNamespace == ownerNSBatch &&
+					prev.OwnerName == ownerNameBatch &&
+					prev.OwnerUID == ownerUIDBatch &&
+					prev.RefKind == refKindBatch &&
+					prev.RefNamespace == refNSBatch &&
+					prev.RefName == refNameBatch {
+					if curHash, hErr := deployer.ComputePolicyHash(p); hErr == nil && curHash == prev.PolicyHash {
+						canParNS = true
+					}
+				}
+			}
+			if canParNS {
+				parList = append(parList, p)
+			} else {
+				seqList = append(seqList, p)
+			}
+		default:
 			parList = append(parList, p)
 		}
 	}
@@ -2634,7 +2675,8 @@ func updateDeployedGroupVersionKind(ctx context.Context, clusterSummary *configv
 	logger logr.Logger) (*configv1beta1.ClusterSummary, error) {
 
 	logger.V(logs.LogDebug).Info("update status with deployed GroupVersionKinds")
-	reports := localResourceReports
+	reports := make([]libsveltosv1beta1.ResourceReport, 0, len(localResourceReports)+len(remoteResourceReports))
+	reports = append(reports, localResourceReports...)
 	reports = append(reports, remoteResourceReports...)
 
 	if len(reports) == 0 {
@@ -2651,6 +2693,7 @@ func updateDeployedGroupVersionKind(ctx context.Context, clusterSummary *configv
 			reader = liveReaderFor(c)
 		}
 		attempt++
+		currentClusterSummary = &configv1beta1.ClusterSummary{}
 		err := reader.Get(ctx,
 			types.NamespacedName{Namespace: clusterSummary.Namespace, Name: clusterSummary.Name},
 			currentClusterSummary)
@@ -2673,6 +2716,7 @@ func updateDeployedGroupVersionKind(ctx context.Context, clusterSummary *configv
 		}
 
 		// update status with list of GroupVersionKinds deployed in a Managed and Management Cluster
+		before := currentClusterSummary.DeepCopy()
 		existingFDI := getFeatureDeploymentInfoForFeatureID(currentClusterSummary, featureID)
 		prevLen := -1
 		if existingFDI != nil {
@@ -2683,7 +2727,11 @@ func updateDeployedGroupVersionKind(ctx context.Context, clusterSummary *configv
 			return nil
 		}
 
-		return getManagementClusterClient().Status().Update(ctx, currentClusterSummary)
+		// MergeFromWithOptimisticLock sends only status.deployedGVKs + resourceVersion so
+		// concurrent features (Resources/Helm/Kustomize) on the same ClusterSummary cannot
+		// silently overwrite each other's FeatureDeploymentInfo entry.
+		return getManagementClusterClient().Status().Patch(ctx, currentClusterSummary,
+			client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 	})
 
 	return currentClusterSummary, err

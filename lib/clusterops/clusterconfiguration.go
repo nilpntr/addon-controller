@@ -20,6 +20,7 @@ import (
 	"context"
 	"hash/fnv"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +45,11 @@ const (
 	ccTimestampFlushTimout = 10 * time.Second
 )
 
+type ccProfileKey struct {
+	profileKind string
+	profileName string
+}
+
 type ccFeatureKey struct {
 	profileKind string
 	profileName string
@@ -56,9 +62,10 @@ type ccTimestampUpdate struct {
 }
 
 type ccPendingBatch struct {
-	c       client.Client
-	timer   *time.Timer
-	updates map[ccFeatureKey]ccTimestampUpdate
+	c              client.Client
+	timer          *time.Timer
+	updates        map[ccFeatureKey]ccTimestampUpdate
+	ensureSections map[ccProfileKey]types.UID
 }
 
 var (
@@ -123,6 +130,25 @@ func getCCAPIReaderFor(c client.Client) client.Reader {
 	return nil
 }
 
+// HasClusterConfigurationAPIReader reports whether c is the production management client
+// configured with a live API reader (false for isolated test/fake clients).
+func HasClusterConfigurationAPIReader(c client.Client) bool {
+	return getCCAPIReaderFor(c) != nil
+}
+
+// ResolveLatestClusterConfiguration returns a copy from the write-through cache when it
+// holds an authoritative (>= informer) ResourceVersion for the same UID as current,
+// along with whether the write-through cache satisfied the lookup.
+func ResolveLatestClusterConfiguration(c client.Client,
+	current *configv1beta1.ClusterConfiguration) (*configv1beta1.ClusterConfiguration, bool) {
+
+	if current == nil {
+		return nil, false
+	}
+	return resolveCachedClusterConfiguration(c,
+		types.NamespacedName{Namespace: current.Namespace, Name: current.Name}, current)
+}
+
 func parseCCRV(rv string) uint64 {
 	v, err := strconv.ParseUint(rv, 10, 64)
 	if err != nil {
@@ -163,9 +189,30 @@ func RecordClusterConfiguration(c client.Client, cc *configv1beta1.ClusterConfig
 }
 
 // InvalidateClusterConfigurationCache removes a ClusterConfiguration entry from the
-// in-process write-through cache (e.g. after deletion or conflict) and cancels any
-// pending deferred timestamp flush for that ClusterConfiguration.
+// in-process write-through cache (e.g. on a 409 conflict retry) and drops pending
+// timestamp updates without discarding other profiles' deferred ensureSections.
 func InvalidateClusterConfigurationCache(namespace, name string) {
+	key := types.NamespacedName{Namespace: namespace, Name: name}
+	ccCacheMu.Lock()
+	delete(ccCache, key)
+	ccCacheMu.Unlock()
+	ccRefreshMu.Lock()
+	if batch, ok := ccPendingBatches[key]; ok {
+		clear(batch.updates)
+		if len(batch.ensureSections) == 0 {
+			if batch.timer != nil {
+				batch.timer.Stop()
+			}
+			delete(ccPendingBatches, key)
+		}
+	}
+	ccRefreshMu.Unlock()
+}
+
+// DropClusterConfigurationPending removes both the write-through cache entry and all
+// pending async batches (including deferred ensureSections) when a ClusterConfiguration
+// is deleted or confirmed NotFound.
+func DropClusterConfigurationPending(namespace, name string) {
 	key := types.NamespacedName{Namespace: namespace, Name: name}
 	ccCacheMu.Lock()
 	delete(ccCache, key)
@@ -283,11 +330,69 @@ func featureIdentityUnchanged(existing *configv1beta1.Feature,
 	return policyDeployed != nil || chartDeployed != nil
 }
 
+// tryReadOnlyCCFastPath checks under ccCacheMu.RLock whether the write-through cache
+// holds an authoritative ClusterConfiguration whose feature section already has the
+// same deployed resource/chart identity set, avoiding a full DeepCopy.
+func tryReadOnlyCCFastPath(c client.Client, ccKey types.NamespacedName,
+	current *configv1beta1.ClusterConfiguration,
+	profileRef *corev1.ObjectReference, featureID libsveltosv1beta1.FeatureID,
+	policyDeployed []configv1beta1.DeployedResource, chartDeployed []configv1beta1.Chart,
+) (prevResources []configv1beta1.DeployedResource, matched bool) {
+
+	if getCCAPIReaderFor(c) == nil || current == nil || (len(policyDeployed) == 0 && len(chartDeployed) == 0) {
+		return nil, false
+	}
+	curRV := parseCCRV(current.ResourceVersion)
+	if curRV == 0 {
+		return nil, false
+	}
+	ccCacheMu.RLock()
+	cached := ccCache[ccKey]
+	if cached == nil || cached.UID != current.UID {
+		ccCacheMu.RUnlock()
+		return nil, false
+	}
+	cachedRV := parseCCRV(cached.ResourceVersion)
+	if cachedRV == 0 || cachedRV < curRV {
+		ccCacheMu.RUnlock()
+		return nil, false
+	}
+
+	idx, err := configv1beta1.GetClusterConfigurationSectionIndex(cached, profileRef.Kind, profileRef.Name)
+	if err != nil {
+		ccCacheMu.RUnlock()
+		return nil, false
+	}
+	var features []configv1beta1.Feature
+	if profileRef.Kind == configv1beta1.ClusterProfileKind {
+		features = cached.Status.ClusterProfileResources[idx].Features
+	} else {
+		features = cached.Status.ProfileResources[idx].Features
+	}
+	for i := range features {
+		if features[i].FeatureID != featureID {
+			continue
+		}
+		if !featureIdentityUnchanged(&features[i], policyDeployed, chartDeployed) {
+			ccCacheMu.RUnlock()
+			return nil, false
+		}
+		if len(features[i].Resources) > 0 {
+			prevResources = make([]configv1beta1.DeployedResource, len(features[i].Resources))
+			copy(prevResources, features[i].Resources)
+		}
+		ccCacheMu.RUnlock()
+		return prevResources, true
+	}
+	ccCacheMu.RUnlock()
+	return nil, false
+}
+
 func cancelPendingCCTimestampRefresh(ccKey types.NamespacedName, fKey ccFeatureKey) {
 	ccRefreshMu.Lock()
 	if batch, ok := ccPendingBatches[ccKey]; ok {
 		delete(batch.updates, fKey)
-		if len(batch.updates) == 0 {
+		if len(batch.updates) == 0 && len(batch.ensureSections) == 0 {
 			if batch.timer != nil {
 				batch.timer.Stop()
 			}
@@ -295,6 +400,63 @@ func cancelPendingCCTimestampRefresh(ccKey types.NamespacedName, fKey ccFeatureK
 		}
 	}
 	ccRefreshMu.Unlock()
+}
+
+// CancelPendingProfileSection removes any deferred empty-section registration for
+// (profileKind, profileName) on ccKey (e.g. when the profile is deleted before flush).
+func CancelPendingProfileSection(ccKey types.NamespacedName, profileKind, profileName string) {
+	pKey := ccProfileKey{profileKind: profileKind, profileName: profileName}
+	ccRefreshMu.Lock()
+	if batch, ok := ccPendingBatches[ccKey]; ok {
+		delete(batch.ensureSections, pKey)
+		if len(batch.updates) == 0 && len(batch.ensureSections) == 0 {
+			if batch.timer != nil {
+				batch.timer.Stop()
+			}
+			delete(ccPendingBatches, ccKey)
+		}
+	}
+	ccRefreshMu.Unlock()
+}
+
+func getOrCreatePendingBatchLocked(c client.Client, ccKey types.NamespacedName) (*ccPendingBatch, bool) {
+	batch, ok := ccPendingBatches[ccKey]
+	if !ok {
+		if len(ccPendingBatches) >= maxPendingCCBatches {
+			return nil, false
+		}
+		batch = &ccPendingBatch{
+			c:              c,
+			updates:        make(map[ccFeatureKey]ccTimestampUpdate),
+			ensureSections: make(map[ccProfileKey]types.UID),
+		}
+		ccPendingBatches[ccKey] = batch
+		scheduled := batch
+		batch.timer = time.AfterFunc(ccTimestampFlushDelay, func() {
+			flushCCTimestampRefresh(ccKey, scheduled)
+		})
+	}
+	batch.c = c
+	return batch, true
+}
+
+// ScheduleClusterConfigurationProfileSection defers appending an empty Status section for
+// a newly matched profile into the per-cluster coalesced batch. If a worker finishes deploying
+// first, UpdateClusterConfigurationReturningPrev writes the populated section and cancels this ensure.
+func ScheduleClusterConfigurationProfileSection(c client.Client, ccKey types.NamespacedName,
+	profileKind, profileName string, profileUID types.UID) bool {
+
+	if getCCAPIReaderFor(c) == nil || profileUID == "" {
+		return false
+	}
+	ccRefreshMu.Lock()
+	defer ccRefreshMu.Unlock()
+	batch, ok := getOrCreatePendingBatchLocked(c, ccKey)
+	if !ok {
+		return false
+	}
+	batch.ensureSections[ccProfileKey{profileKind: profileKind, profileName: profileName}] = profileUID
+	return true
 }
 
 func scheduleCCTimestampRefresh(c client.Client, ccKey types.NamespacedName, fKey ccFeatureKey,
@@ -313,22 +475,10 @@ func scheduleCCTimestampRefresh(c client.Client, ccKey types.NamespacedName, fKe
 
 	ccRefreshMu.Lock()
 	defer ccRefreshMu.Unlock()
-	batch, ok := ccPendingBatches[ccKey]
+	batch, ok := getOrCreatePendingBatchLocked(c, ccKey)
 	if !ok {
-		if len(ccPendingBatches) >= maxPendingCCBatches {
-			return false
-		}
-		batch = &ccPendingBatch{
-			c:       c,
-			updates: make(map[ccFeatureKey]ccTimestampUpdate),
-		}
-		ccPendingBatches[ccKey] = batch
-		scheduled := batch
-		batch.timer = time.AfterFunc(ccTimestampFlushDelay, func() {
-			flushCCTimestampRefresh(ccKey, scheduled)
-		})
+		return false
 	}
-	batch.c = c
 	batch.updates[fKey] = ccTimestampUpdate{
 		policyDeployed: polCopy,
 		chartDeployed:  chartCopy,
@@ -342,7 +492,7 @@ func flushCCTimestampRefresh(ccKey types.NamespacedName, expected *ccPendingBatc
 
 	ccRefreshMu.Lock()
 	batch, ok := ccPendingBatches[ccKey]
-	if !ok || batch != expected || len(batch.updates) == 0 {
+	if !ok || batch != expected || (len(batch.updates) == 0 && len(batch.ensureSections) == 0) {
 		ccRefreshMu.Unlock()
 		return
 	}
@@ -351,6 +501,7 @@ func flushCCTimestampRefresh(ccKey types.NamespacedName, expected *ccPendingBatc
 	}
 	c := batch.c
 	updates := batch.updates
+	ensureSections := batch.ensureSections
 	delete(ccPendingBatches, ccKey)
 	ccRefreshMu.Unlock()
 
@@ -375,7 +526,7 @@ func flushCCTimestampRefresh(ccKey types.NamespacedName, expected *ccPendingBatc
 		cc := &configv1beta1.ClusterConfiguration{}
 		if err := reader.Get(ctx, ccKey, cc); err != nil {
 			if apierrors.IsNotFound(err) {
-				InvalidateClusterConfigurationCache(ccKey.Namespace, ccKey.Name)
+				DropClusterConfigurationPending(ccKey.Namespace, ccKey.Name)
 				return nil
 			}
 			return err
@@ -385,6 +536,37 @@ func flushCCTimestampRefresh(ccKey types.NamespacedName, expected *ccPendingBatc
 		}
 
 		changed := false
+		for pKey, ownerUID := range ensureSections {
+			// Guard against resurrecting a deleted profile's section: only append if the
+			// profile is still recorded in OwnerReferences with matching UID.
+			stillOwned := false
+			for i := range cc.OwnerReferences {
+				if cc.OwnerReferences[i].UID == ownerUID &&
+					cc.OwnerReferences[i].Kind == pKey.profileKind &&
+					cc.OwnerReferences[i].Name == pKey.profileName {
+					stillOwned = true
+					break
+				}
+			}
+			if !stillOwned {
+				continue
+			}
+			if _, idxErr := configv1beta1.GetClusterConfigurationSectionIndex(cc, pKey.profileKind, pKey.profileName); idxErr == nil {
+				continue
+			}
+			if pKey.profileKind == configv1beta1.ClusterProfileKind {
+				cc.Status.ClusterProfileResources = append(
+					cc.Status.ClusterProfileResources,
+					configv1beta1.ClusterProfileResource{ClusterProfileName: pKey.profileName},
+				)
+			} else {
+				cc.Status.ProfileResources = append(
+					cc.Status.ProfileResources,
+					configv1beta1.ProfileResource{ProfileName: pKey.profileName},
+				)
+			}
+			changed = true
+		}
 		for fKey, upd := range updates {
 			idx, idxErr := configv1beta1.GetClusterConfigurationSectionIndex(cc, fKey.profileKind, fKey.profileName)
 			if idxErr != nil {
@@ -524,6 +706,24 @@ func UpdateClusterConfigurationReturningPrev(ctx context.Context, c client.Clien
 			}
 			return getErr
 		}
+		fKey := ccFeatureKey{
+			profileKind: profileRef.Kind,
+			profileName: profileRef.Name,
+			featureID:   featureID,
+		}
+		// Zero-DeepCopy read-only fast path: check our write-through cache directly under
+		// RLock before copying the full ClusterConfiguration.
+		if attempt == 1 && !clean && !mergeWithPrev {
+			if fastPrev, ok := tryReadOnlyCCFastPath(c, ccKey, clusterConfiguration,
+				profileRef, featureID, policyDeployed, chartDeployed); ok {
+				if scheduleCCTimestampRefresh(c, ccKey, fKey, policyDeployed, chartDeployed) {
+					prevResources = fastPrev
+					hasPrevSection = true
+					return nil
+				}
+			}
+		}
+
 		fromWriteThroughCache := false
 		if attempt == 1 {
 			clusterConfiguration, fromWriteThroughCache = resolveCachedClusterConfiguration(c, ccKey, clusterConfiguration)
@@ -536,17 +736,20 @@ func UpdateClusterConfigurationReturningPrev(ctx context.Context, c client.Clien
 			if clean {
 				return nil
 			}
-			// If section is missing on a cached read, re-read live before upserting so we
-			// never duplicate an entry or livelock if another profile recreated the object.
+			// If section is missing on a cached read, re-read live into a fresh object before
+			// upserting so we never merge JSON over stale fields or duplicate an entry.
 			if live := getCCAPIReaderFor(c); live != nil && reader != live {
-				if liveErr := live.Get(ctx, ccKey, clusterConfiguration); liveErr == nil {
+				fresh := &configv1beta1.ClusterConfiguration{}
+				if liveErr := live.Get(ctx, ccKey, fresh); liveErr == nil {
+					clusterConfiguration = fresh
 					fromWriteThroughCache = false
 					index, getErr = configv1beta1.GetClusterConfigurationSectionIndex(clusterConfiguration, profileRef.Kind, profileRef.Name)
 				}
 			}
 			if getErr != nil {
 				// Restore OwnerReference too when self-healing a missing section so deleting
-				// another owning profile cannot drop this ClusterConfiguration.
+				// another owning profile cannot drop this ClusterConfiguration. Use a minimal
+				// metadata-only MergeFrom patch instead of full-object PUT.
 				if profileRef.UID != "" {
 					hasOwner := false
 					for i := range clusterConfiguration.OwnerReferences {
@@ -556,15 +759,25 @@ func UpdateClusterConfigurationReturningPrev(ctx context.Context, c client.Clien
 						}
 					}
 					if !hasOwner {
-						clusterConfiguration.OwnerReferences = append(clusterConfiguration.OwnerReferences, metav1.OwnerReference{
+						before := &configv1beta1.ClusterConfiguration{
+							ObjectMeta: metav1.ObjectMeta{
+								Namespace:       clusterConfiguration.Namespace,
+								Name:            clusterConfiguration.Name,
+								ResourceVersion: clusterConfiguration.ResourceVersion,
+								OwnerReferences: slices.Clone(clusterConfiguration.OwnerReferences),
+							},
+						}
+						patched := before.DeepCopy()
+						patched.OwnerReferences = append(patched.OwnerReferences, metav1.OwnerReference{
 							APIVersion: configv1beta1.GroupVersion.String(),
 							Kind:       profileRef.Kind,
 							Name:       profileRef.Name,
 							UID:        profileRef.UID,
 						})
-						if updErr := c.Update(ctx, clusterConfiguration); updErr != nil {
+						if updErr := c.Patch(ctx, patched, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); updErr != nil {
 							return updErr
 						}
+						clusterConfiguration = patched
 						// Cache the persisted OwnerReference update BEFORE mutating Status in memory.
 						RecordClusterConfiguration(c, clusterConfiguration)
 					}
@@ -607,16 +820,6 @@ func UpdateClusterConfigurationReturningPrev(ctx context.Context, c client.Clien
 		if mergeWithPrev && len(prevResources) > 0 {
 			toWrite = mergeDeployedResources(prevResources, policyDeployed)
 		}
-		fKey := ccFeatureKey{
-			profileKind: profileRef.Kind,
-			profileName: profileRef.Name,
-			featureID:   featureID,
-		}
-		// Fast path: when our in-process write-through cache is authoritative (no external
-		// newer RV observed), this is a steady-state deploy (!clean && !mergeWithPrev), and
-		// the deployed resource/chart identity set is 100% identical (only LastAppliedTime
-		// changed), avoid blocking the deploy critical path on a full-object ClusterConfiguration
-		// Status().Update (~155-174ms on large fleets) and coalesce the timestamp refresh async.
 		if fromWriteThroughCache && !clean && !mergeWithPrev && existingFeature != nil &&
 			(len(toWrite) > 0 || len(chartDeployed) > 0) &&
 			featureIdentityUnchanged(existingFeature, toWrite, chartDeployed) {
@@ -631,6 +834,7 @@ func UpdateClusterConfigurationReturningPrev(ctx context.Context, c client.Clien
 			return updErr
 		}
 		if updated {
+			CancelPendingProfileSection(ccKey, profileRef.Kind, profileRef.Name)
 			RecordClusterConfiguration(c, clusterConfiguration)
 		} else {
 			// When the status write was skipped (both prev and new empty), prev came from an

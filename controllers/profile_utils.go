@@ -24,6 +24,7 @@ import (
 	"maps"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -195,12 +196,36 @@ func canRemoveFinalizer(ctx context.Context, c client.Client, profileScope *scop
 // - Each ClusterProfile/Profile matching corresponding Cluster and deploying add-ons/applications
 //   is added as OwnerReference
 
+func profileHasDeployableFeatures(profile client.Object) bool {
+	switch p := profile.(type) {
+	case *configv1beta1.ClusterProfile:
+		return len(p.Spec.PolicyRefs) > 0 || len(p.Spec.HelmCharts) > 0 || len(p.Spec.KustomizationRefs) > 0
+	case *configv1beta1.Profile:
+		return len(p.Spec.PolicyRefs) > 0 || len(p.Spec.HelmCharts) > 0 || len(p.Spec.KustomizationRefs) > 0
+	default:
+		return false
+	}
+}
+
 // updateClusterConfigurationProfileResources adds a section for ClusterProfile/Profile
 // in clusterConfiguration Status.(Cluster)ProfileResources
 func updateClusterConfigurationProfileResources(ctx context.Context, c client.Client,
 	profile client.Object, clusterConfiguration *configv1beta1.ClusterConfiguration) error {
 
 	profileKind := profile.GetObjectKind().GroupVersionKind().Kind
+	if hasClusterConfigurationProfileSection(clusterConfiguration, profile) {
+		return nil
+	}
+	// When the profile has deployable features and a live API reader is configured, defer
+	// writing the empty placeholder section into the coalesced batch so workers can upsert
+	// the populated section without serializing behind placeholder Status updates.
+	if clusterops.HasClusterConfigurationAPIReader(c) && profileHasDeployableFeatures(profile) {
+		ccKey := types.NamespacedName{Namespace: clusterConfiguration.Namespace, Name: clusterConfiguration.Name}
+		if clusterops.ScheduleClusterConfigurationProfileSection(c, ccKey, profileKind, profile.GetName(), profile.GetUID()) {
+			return nil
+		}
+	}
+
 	fetch := clusterConfigurationFetcher(ctx, c, clusterConfiguration)
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		currentClusterConfiguration, err := fetch()
@@ -248,30 +273,43 @@ const recentlyCleanedCCTTL = 30 * time.Second
 var (
 	ccRecentlyCleanedMu sync.RWMutex
 	ccRecentlyCleaned   = make(map[types.NamespacedName]time.Time)
+	ccRecentlyMutated   = make(map[types.NamespacedName]time.Time)
 )
 
-func markClusterConfigurationRecentlyCleaned(namespace, name string) {
-	now := time.Now()
-	key := types.NamespacedName{Namespace: namespace, Name: name}
-	ccRecentlyCleanedMu.Lock()
-	if len(ccRecentlyCleaned) >= 4096 {
+func markCCTTLMap(m map[types.NamespacedName]time.Time, key types.NamespacedName, now time.Time) {
+	if len(m) >= 4096 {
 		var oldestKey types.NamespacedName
 		var oldestExp time.Time
-		for k, exp := range ccRecentlyCleaned {
+		for k, exp := range m {
 			if !now.Before(exp) {
-				delete(ccRecentlyCleaned, k)
+				delete(m, k)
 			} else if oldestExp.IsZero() || exp.Before(oldestExp) {
 				oldestKey = k
 				oldestExp = exp
 			}
 		}
-		if len(ccRecentlyCleaned) >= 4096 && !oldestExp.IsZero() {
-			delete(ccRecentlyCleaned, oldestKey)
+		if len(m) >= 4096 && !oldestExp.IsZero() {
+			delete(m, oldestKey)
 		}
 	}
-	ccRecentlyCleaned[key] = now.Add(recentlyCleanedCCTTL)
+	m[key] = now.Add(recentlyCleanedCCTTL)
+}
+
+func markClusterConfigurationRecentlyCleaned(namespace, name string) {
+	now := time.Now()
+	key := types.NamespacedName{Namespace: namespace, Name: name}
+	ccRecentlyCleanedMu.Lock()
+	markCCTTLMap(ccRecentlyCleaned, key, now)
 	ccRecentlyCleanedMu.Unlock()
-	clusterops.InvalidateClusterConfigurationCache(namespace, name)
+	clusterops.DropClusterConfigurationPending(namespace, name)
+}
+
+func markClusterConfigurationRecentlyMutated(namespace, name string) {
+	now := time.Now()
+	key := types.NamespacedName{Namespace: namespace, Name: name}
+	ccRecentlyCleanedMu.Lock()
+	markCCTTLMap(ccRecentlyMutated, key, now)
+	ccRecentlyCleanedMu.Unlock()
 }
 
 func wasClusterConfigurationRecentlyCleaned(namespace, name string) bool {
@@ -279,6 +317,33 @@ func wasClusterConfigurationRecentlyCleaned(namespace, name string) bool {
 	exp, ok := ccRecentlyCleaned[types.NamespacedName{Namespace: namespace, Name: name}]
 	ccRecentlyCleanedMu.RUnlock()
 	return ok && time.Now().Before(exp)
+}
+
+func wasClusterConfigurationRecentlyMutated(namespace, name string) bool {
+	ccRecentlyCleanedMu.RLock()
+	exp, ok := ccRecentlyMutated[types.NamespacedName{Namespace: namespace, Name: name}]
+	ccRecentlyCleanedMu.RUnlock()
+	return ok && time.Now().Before(exp)
+}
+
+// isOwnedByProfileWithUID verifies that cc carries an OwnerReference matching profile's
+// Group, Kind, Name, AND UID (when profile.GetUID() is set), closing rapid delete->recreate
+// UID mismatches that name-only util.IsOwnedByObject ignores.
+func isOwnedByProfileWithUID(cc *configv1beta1.ClusterConfiguration, profile client.Object, targetGK schema.GroupKind) bool {
+	if !util.IsOwnedByObject(cc, profile, targetGK) {
+		return false
+	}
+	uid := profile.GetUID()
+	if uid == "" {
+		return true
+	}
+	for i := range cc.OwnerReferences {
+		ref := &cc.OwnerReferences[i]
+		if ref.Kind == targetGK.Kind && ref.Name == profile.GetName() && ref.UID == uid {
+			return true
+		}
+	}
+	return false
 }
 
 func hasClusterConfigurationProfileSection(cc *configv1beta1.ClusterConfiguration, profile client.Object) bool {
@@ -333,7 +398,7 @@ func updateClusterConfigurationOwnerReferences(ctx context.Context, c client.Cli
 		Kind:  profile.GetObjectKind().GroupVersionKind().Kind,
 	}
 
-	if util.IsOwnedByObject(clusterConfiguration, profile, targetGK) {
+	if isOwnedByProfileWithUID(clusterConfiguration, profile, targetGK) {
 		return clusterConfiguration, nil
 	}
 
@@ -352,12 +417,35 @@ func updateClusterConfigurationOwnerReferences(ctx context.Context, c client.Cli
 			return err
 		}
 
-		currentClusterConfiguration.OwnerReferences = util.EnsureOwnerRef(currentClusterConfiguration.OwnerReferences, ownerRef)
-		if err := c.Update(ctx, currentClusterConfiguration); err != nil {
+		if isOwnedByProfileWithUID(currentClusterConfiguration, profile, targetGK) {
+			latest = currentClusterConfiguration
+			return nil
+		}
+		// Patch only metadata.ownerReferences with optimistic lock, replacing any stale-UID
+		// entry for the same (Kind, Name) after a delete/recreate.
+		before := &configv1beta1.ClusterConfiguration{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:       currentClusterConfiguration.Namespace,
+				Name:            currentClusterConfiguration.Name,
+				ResourceVersion: currentClusterConfiguration.ResourceVersion,
+				OwnerReferences: slices.Clone(currentClusterConfiguration.OwnerReferences),
+			},
+		}
+		patched := before.DeepCopy()
+		filtered := make([]metav1.OwnerReference, 0, len(patched.OwnerReferences)+1)
+		for i := range patched.OwnerReferences {
+			ref := patched.OwnerReferences[i]
+			if ref.Kind == ownerRef.Kind && ref.Name == ownerRef.Name {
+				continue
+			}
+			filtered = append(filtered, ref)
+		}
+		patched.OwnerReferences = append(filtered, ownerRef)
+		if err := c.Patch(ctx, patched, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
-		clusterops.RecordClusterConfiguration(c, currentClusterConfiguration)
-		latest = currentClusterConfiguration
+		clusterops.RecordClusterConfiguration(c, patched)
+		latest = patched
 		return nil
 	})
 
@@ -375,22 +463,25 @@ func updateClusterConfigurationWithProfile(ctx context.Context, c client.Client,
 	unlock := clusterops.LockClusterConfiguration(clusterConfiguration.Namespace, clusterConfiguration.Name)
 	defer unlock()
 
+	// Prefer the fresher write-through cached object when available so consecutive profile
+	// reconciles start from the latest RV with zero extra live GETs or 409 retries.
+	clusterConfiguration, fromCache := clusterops.ResolveLatestClusterConfiguration(c, clusterConfiguration)
+
 	targetGK := schema.GroupKind{
 		Group: configv1beta1.GroupVersion.Group,
 		Kind:  profile.GetObjectKind().GroupVersionKind().Kind,
 	}
-	recentlyCleaned := wasClusterConfigurationRecentlyCleaned(clusterConfiguration.Namespace, clusterConfiguration.Name)
-	if !recentlyCleaned &&
-		util.IsOwnedByObject(clusterConfiguration, profile, targetGK) &&
+	recentlyDeleted := wasClusterConfigurationRecentlyCleaned(clusterConfiguration.Namespace, clusterConfiguration.Name)
+	needsLiveRefresh := recentlyDeleted || (!fromCache && wasClusterConfigurationRecentlyMutated(clusterConfiguration.Namespace, clusterConfiguration.Name))
+	if !needsLiveRefresh &&
+		isOwnedByProfileWithUID(clusterConfiguration, profile, targetGK) &&
 		hasClusterConfigurationProfileSection(clusterConfiguration, profile) {
 		return nil
 	}
 
-	// Refresh live state only when this ClusterConfiguration was recently cleaned so a
-	// stale cached copy after rapid unmatch -> re-match never skips restoring ownership
-	// or swallows a 404 after last-owner deletion, without forcing uncached API GETs on
-	// every steady-state ClusterProfile reconcile.
-	if recentlyCleaned {
+	// Refresh live state when this ClusterConfiguration was recently deleted, or when it
+	// was recently mutated by a non-deleting cleanup and our write-through cache missed.
+	if needsLiveRefresh {
 		live := &configv1beta1.ClusterConfiguration{}
 		if err := liveReaderFor(c).Get(ctx,
 			types.NamespacedName{Namespace: clusterConfiguration.Namespace, Name: clusterConfiguration.Name},
@@ -663,23 +754,24 @@ func cleanClusterConfiguration(ctx context.Context, c client.Client, profile cli
 	unlock := clusterops.LockClusterConfiguration(clusterConfiguration.Namespace, clusterConfiguration.Name)
 	defer unlock()
 
-	// Mark before issuing the delete/update so concurrent re-matches serialize behind
-	// LockClusterConfiguration and always observe recentlyCleaned == true.
-	markClusterConfigurationRecentlyCleaned(clusterConfiguration.Namespace, clusterConfiguration.Name)
+	ccKey := types.NamespacedName{Namespace: clusterConfiguration.Namespace, Name: clusterConfiguration.Name}
+	clusterops.CancelPendingProfileSection(ccKey,
+		profile.GetObjectKind().GroupVersionKind().Kind, profile.GetName())
 
 	// remove ClusterProfile/Profile as one of the ClusterConfiguration's owners
-	deleted, err := cleanClusterConfigurationOwnerReferences(ctx, c, profile, clusterConfiguration)
+	latest, deleted, err := cleanClusterConfigurationOwnerReferences(ctx, c, profile, clusterConfiguration)
 	if err != nil {
 		return err
 	}
 	if deleted {
 		// ClusterConfiguration was deleted because this profile was its last owner;
-		// skip the follow-up status update (which would read the stale informer cache and 404).
+		// mark recently deleted so rapid re-match reads live and skips stale cache.
+		markClusterConfigurationRecentlyCleaned(clusterConfiguration.Namespace, clusterConfiguration.Name)
 		return nil
 	}
 
 	// remove the section in ClusterConfiguration.Status.ProfileResource used for this ClusterProfile/Profile
-	err = cleanClusterConfigurationProfileResources(ctx, c, profile, clusterConfiguration)
+	err = cleanClusterConfigurationProfileResources(ctx, c, profile, latest)
 	if err != nil {
 		return err
 	}
@@ -688,7 +780,7 @@ func cleanClusterConfiguration(ctx context.Context, c client.Client, profile cli
 }
 
 func cleanClusterConfigurationOwnerReferences(ctx context.Context, c client.Client, profile client.Object,
-	clusterConfiguration *configv1beta1.ClusterConfiguration) (bool, error) {
+	clusterConfiguration *configv1beta1.ClusterConfiguration) (*configv1beta1.ClusterConfiguration, bool, error) {
 
 	ownerRef := metav1.OwnerReference{
 		Kind:       profile.GetObjectKind().GroupVersionKind().Kind,
@@ -702,6 +794,7 @@ func cleanClusterConfigurationOwnerReferences(ctx context.Context, c client.Clie
 		Kind:  profile.GetObjectKind().GroupVersionKind().Kind,
 	}
 
+	latest := clusterConfiguration
 	deleted := false
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		deleted = false
@@ -722,11 +815,16 @@ func cleanClusterConfigurationOwnerReferences(ctx context.Context, c client.Clie
 		}
 
 		if !util.IsOwnedByObject(currentClusterConfiguration, profile, targetGK) {
+			latest = currentClusterConfiguration
+			clusterops.RecordClusterConfiguration(c, currentClusterConfiguration)
 			return nil
 		}
 
-		currentClusterConfiguration.OwnerReferences = util.RemoveOwnerRef(currentClusterConfiguration.OwnerReferences, ownerRef)
-		if len(currentClusterConfiguration.OwnerReferences) == 0 {
+		newOwners := util.RemoveOwnerRef(slices.Clone(currentClusterConfiguration.OwnerReferences), ownerRef)
+		if len(newOwners) == 0 {
+			// Mark BEFORE issuing Delete so concurrent createClusterConfiguration /
+			// allClusterConfigurationsExist calls never race a last-owner deletion.
+			markClusterConfigurationRecentlyCleaned(clusterConfiguration.Namespace, clusterConfiguration.Name)
 			var delOpts []client.DeleteOption
 			precond := client.Preconditions{}
 			if uid := currentClusterConfiguration.UID; uid != "" {
@@ -745,34 +843,37 @@ func cleanClusterConfigurationOwnerReferences(ctx context.Context, c client.Clie
 				}
 				return err
 			}
-			markClusterConfigurationRecentlyCleaned(clusterConfiguration.Namespace, clusterConfiguration.Name)
 			deleted = true
 			return nil
 		}
-		if err := c.Update(ctx, currentClusterConfiguration); err != nil {
+		// Minimal metadata-only MergeFrom patch with optimistic lock instead of full-object PUT.
+		before := &configv1beta1.ClusterConfiguration{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:       currentClusterConfiguration.Namespace,
+				Name:            currentClusterConfiguration.Name,
+				ResourceVersion: currentClusterConfiguration.ResourceVersion,
+				OwnerReferences: slices.Clone(currentClusterConfiguration.OwnerReferences),
+			},
+		}
+		patched := before.DeepCopy()
+		patched.OwnerReferences = newOwners
+		if err := c.Patch(ctx, patched, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
-		markClusterConfigurationRecentlyCleaned(clusterConfiguration.Namespace, clusterConfiguration.Name)
+		markClusterConfigurationRecentlyMutated(clusterConfiguration.Namespace, clusterConfiguration.Name)
+		clusterops.RecordClusterConfiguration(c, patched)
+		latest = patched
 		return nil
 	})
-	return deleted, err
+	return latest, deleted, err
 }
 
 func cleanClusterConfigurationProfileResources(ctx context.Context, c client.Client, profile client.Object,
 	clusterConfiguration *configv1beta1.ClusterConfiguration) error {
 
-	attempt := 0
+	fetch := clusterConfigurationFetcher(ctx, c, clusterConfiguration)
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		reader := client.Reader(c)
-		if attempt > 0 {
-			reader = liveReaderFor(c)
-		}
-		attempt++
-		currentClusterConfiguration := &configv1beta1.ClusterConfiguration{}
-		err := reader.Get(ctx, types.NamespacedName{
-			Namespace: clusterConfiguration.Namespace,
-			Name:      clusterConfiguration.Name,
-		}, currentClusterConfiguration)
+		currentClusterConfiguration, err := fetch()
 		if err != nil {
 			// If ClusterConfiguration is not found, nothing to do here.
 			// ClusterConfiguration is removed if (Cluster)Profile was the last owner.
@@ -816,7 +917,8 @@ func cleanClusterProfileResources(ctx context.Context, c client.Client, profile 
 		if err := c.Status().Update(ctx, currentClusterConfiguration); err != nil {
 			return err
 		}
-		markClusterConfigurationRecentlyCleaned(currentClusterConfiguration.Namespace, currentClusterConfiguration.Name)
+		markClusterConfigurationRecentlyMutated(currentClusterConfiguration.Namespace, currentClusterConfiguration.Name)
+		clusterops.RecordClusterConfiguration(c, currentClusterConfiguration)
 	}
 	return nil
 }
@@ -845,7 +947,8 @@ func cleanProfileResources(ctx context.Context, c client.Client, profile client.
 		if err := c.Status().Update(ctx, currentClusterConfiguration); err != nil {
 			return err
 		}
-		markClusterConfigurationRecentlyCleaned(currentClusterConfiguration.Namespace, currentClusterConfiguration.Name)
+		markClusterConfigurationRecentlyMutated(currentClusterConfiguration.Namespace, currentClusterConfiguration.Name)
+		clusterops.RecordClusterConfiguration(c, currentClusterConfiguration)
 	}
 	return nil
 }

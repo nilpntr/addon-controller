@@ -143,7 +143,7 @@ func TestUpdateClusterConfigurationAsyncTimestampFastPath(t *testing.T) {
 	// Wait past ccTimestampFlushDelay and confirm 3 resources remain intact and no extra write fired.
 	time.Sleep(ccTimestampFlushDelay + 150*time.Millisecond)
 	if got := statusWrites.Load(); got != 2 {
-		t.Fatalf("cancelled timestamp refresh unexpectedly wrote: total=%d", got)
+		t.Fatalf("canceled timestamp refresh unexpectedly wrote: total=%d", got)
 	}
 	current := &configv1beta1.ClusterConfiguration{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "capi--cluster1"}, current); err != nil {
@@ -175,5 +175,72 @@ func TestUpdateClusterConfigurationAsyncTimestampFastPath(t *testing.T) {
 	}
 	if got := statusWrites.Load(); got != 3 {
 		t.Fatalf("expected async timestamp flush to write once (total=3), got %d", got)
+	}
+}
+
+func TestScheduleClusterConfigurationProfileSectionCoalescingAndNonResurrection(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := configv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme: %v", err)
+	}
+
+	cc := &configv1beta1.ClusterConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "default",
+			Name:            "capi--cluster2",
+			UID:             types.UID("cc-uid-2"),
+			ResourceVersion: "1",
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: configv1beta1.GroupVersion.String(),
+					Kind:       configv1beta1.ClusterProfileKind,
+					Name:       "cp-keep",
+					UID:        types.UID("uid-keep"),
+				},
+			},
+		},
+	}
+
+	var statusWrites atomic.Int64
+	raw := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(cc).
+		WithObjects(cc).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				statusWrites.Add(1)
+				return cl.SubResource(subResourceName).Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
+	c := &comparableClient{Client: raw}
+	SetClusterConfigurationAPIReader(c, c)
+	defer SetClusterConfigurationAPIReader(nil, nil)
+
+	ccKey := types.NamespacedName{Namespace: "default", Name: "capi--cluster2"}
+	// Schedule one owned profile (cp-keep) and one unowned/deleted profile (cp-deleted).
+	if !ScheduleClusterConfigurationProfileSection(c, ccKey, configv1beta1.ClusterProfileKind, "cp-keep", types.UID("uid-keep")) {
+		t.Fatalf("expected schedule to succeed for cp-keep")
+	}
+	if !ScheduleClusterConfigurationProfileSection(c, ccKey, configv1beta1.ClusterProfileKind, "cp-deleted", types.UID("uid-deleted")) {
+		t.Fatalf("expected schedule to succeed for cp-deleted")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && statusWrites.Load() < 1 {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := statusWrites.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced flush write, got %d", got)
+	}
+
+	current := &configv1beta1.ClusterConfiguration{}
+	if err := c.Get(context.Background(), ccKey, current); err != nil {
+		t.Fatalf("get cc: %v", err)
+	}
+	if len(current.Status.ClusterProfileResources) != 1 ||
+		current.Status.ClusterProfileResources[0].ClusterProfileName != "cp-keep" {
+		t.Fatalf("expected only cp-keep in status (cp-deleted must not be resurrected), got %+v",
+			current.Status.ClusterProfileResources)
 	}
 }

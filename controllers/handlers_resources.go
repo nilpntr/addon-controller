@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/go-logr/logr"
@@ -136,14 +137,6 @@ func postProcessDeployedResources(ctx context.Context, remoteRestConfig *rest.Co
 	prevFeatureSummary := getFeatureSummaryForFeatureID(clusterSummary, libsveltosv1beta1.FeatureResources)
 	wasProvisioned := prevProvisioned || (prevFeatureSummary != nil && prevFeatureSummary.Status == libsveltosv1beta1.FeatureStatusProvisioned)
 
-	// Irrespective of error, update deployed gvks. Otherwise cleanup won't happen in case
-	var gvkErr error
-	clusterSummary, gvkErr = updateDeployedGroupVersionKind(ctx, clusterSummary, libsveltosv1beta1.FeatureResources,
-		localResourceReports, remoteResourceReports, logger)
-	if gvkErr != nil {
-		return gvkErr
-	}
-
 	profileRef, err := configv1beta1.GetProfileRef(clusterSummary)
 	if err != nil {
 		return err
@@ -158,12 +151,14 @@ func postProcessDeployedResources(ctx context.Context, remoteRestConfig *rest.Co
 	remoteDeployed := make([]libsveltosv1beta1.Resource, len(remoteResourceReports))
 	resourceDeployed := make([]configv1beta1.DeployedResource, len(remoteResourceReports)+len(localResourceReports))
 
-	if !isPullMode {
+	updateCCAndReloader := func() error {
+		if isPullMode {
+			return nil
+		}
 		remoteResources := clusterops.ConvertResourceReportsToObjectReference(remoteResourceReports)
-		err = updateReloaderWithDeployedResources(ctx, clusterSummary, profileRef, libsveltosv1beta1.FeatureResources,
-			remoteResources, !isReloaderEnabled(clusterSummary), logger)
-		if err != nil {
-			return err
+		if relErr := updateReloaderWithDeployedResources(ctx, clusterSummary, profileRef, libsveltosv1beta1.FeatureResources,
+			remoteResources, !isReloaderEnabled(clusterSummary), logger); relErr != nil {
+			return relErr
 		}
 
 		for i := range remoteResourceReports {
@@ -183,11 +178,12 @@ func postProcessDeployedResources(ctx context.Context, remoteRestConfig *rest.Co
 		// sees the status as provisioned, will update the ClusterConfiguration.
 		// On partial deploy error, merge with previous resources so uncleaned resources are never erased.
 		var prevResources []configv1beta1.DeployedResource
-		prevResources, hasPrevCC, err = clusterops.UpdateClusterConfigurationReturningPrev(ctx, c, isDryRun, clean,
+		var ccErr error
+		prevResources, hasPrevCC, ccErr = clusterops.UpdateClusterConfigurationReturningPrev(ctx, c, isDryRun, clean,
 			deployError != nil, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 			clusterSummary.Spec.ClusterType, profileRef, featureHandler.id, resourceDeployed, nil)
-		if err != nil {
-			return err
+		if ccErr != nil {
+			return ccErr
 		}
 		if hasPrevCC {
 			for i := range prevResources {
@@ -200,6 +196,46 @@ func postProcessDeployedResources(ctx context.Context, remoteRestConfig *rest.Co
 		}
 		if !prevCleanPass {
 			hasPrevCC = false
+		}
+		return nil
+	}
+
+	// On initial non-DryRun push deploys, ClusterSummary.Status.DeployedGVKs and
+	// ClusterConfiguration.Status are disjoint objects and can be persisted concurrently.
+	if !isPullMode && !isDryRun && deployError == nil && len(prevGVKs) == 0 {
+		var (
+			wg            sync.WaitGroup
+			updatedCS     *configv1beta1.ClusterSummary
+			gvkErr, ccErr error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			updatedCS, gvkErr = updateDeployedGroupVersionKind(ctx, clusterSummary, libsveltosv1beta1.FeatureResources,
+				localResourceReports, remoteResourceReports, logger)
+		}()
+		go func() {
+			defer wg.Done()
+			ccErr = updateCCAndReloader()
+		}()
+		wg.Wait()
+		if gvkErr != nil {
+			return gvkErr
+		}
+		clusterSummary = updatedCS
+		if ccErr != nil {
+			return ccErr
+		}
+	} else {
+		// Irrespective of error, update deployed gvks. Otherwise cleanup won't happen in case
+		var gvkErr error
+		clusterSummary, gvkErr = updateDeployedGroupVersionKind(ctx, clusterSummary, libsveltosv1beta1.FeatureResources,
+			localResourceReports, remoteResourceReports, logger)
+		if gvkErr != nil {
+			return gvkErr
+		}
+		if err = updateCCAndReloader(); err != nil {
+			return err
 		}
 	}
 
