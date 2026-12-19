@@ -17,7 +17,10 @@ limitations under the License.
 package controllers
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"os"
 	"reflect"
 	"testing"
@@ -520,5 +523,95 @@ func TestDeployUnstructuredOptimisticSSAFastPath(t *testing.T) {
 	}
 	if !entry.IsAppliedCoolingDown(stateKey) {
 		t.Fatalf("expected optimistic SSA cooldown to be active after 409")
+	}
+}
+
+func TestDecodeHelmReleaseSecretAndDriftCache(t *testing.T) {
+	payloadJSON := `{"name":"demo","version":3,"namespace":"default","info":{"status":"deployed"},"manifest":"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm1\n"}`
+
+	// 1. Gzipped + base64 (standard Helm v3/v4 storage format).
+	var gzBuf bytes.Buffer
+	zw := gzip.NewWriter(&gzBuf)
+	if _, err := zw.Write([]byte(payloadJSON)); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	gzSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "sh.helm.release.v1.demo.v3",
+			Labels: map[string]string{"owner": "helm", "name": "demo", "version": "3"},
+		},
+		Data: map[string][]byte{
+			"release": []byte(base64.StdEncoding.EncodeToString(gzBuf.Bytes())),
+		},
+	}
+	rel, err := decodeHelmReleaseSecret(gzSecret)
+	if err != nil {
+		t.Fatalf("decode gzipped secret: %v", err)
+	}
+	if rel.Name != "demo" || rel.Version != 3 || rel.Labels["owner"] != "helm" {
+		t.Fatalf("unexpected decoded gzip release: %+v", rel)
+	}
+
+	// 2. Uncompressed base64 (legacy Helm storage format).
+	plainSecret := &corev1.Secret{
+		Data: map[string][]byte{
+			"release": []byte(base64.StdEncoding.EncodeToString([]byte(payloadJSON))),
+		},
+	}
+	rel2, err := decodeHelmReleaseSecret(plainSecret)
+	if err != nil || rel2.Version != 3 {
+		t.Fatalf("decode uncompressed secret failed: rel=%+v err=%v", rel2, err)
+	}
+
+	// 3. Corrupt payload or missing info section must return an error so callers fall back cleanly.
+	if _, err := decodeHelmReleaseSecret(&corev1.Secret{Data: map[string][]byte{"release": []byte("!!!not-b64!!!")}}); err == nil {
+		t.Fatalf("expected error on corrupt release secret")
+	}
+	noInfoSecret := &corev1.Secret{
+		Data: map[string][]byte{"release": []byte(base64.StdEncoding.EncodeToString([]byte(`{"name":"demo","version":3}`)))},
+	}
+	if _, err := decodeHelmReleaseSecret(noInfoSecret); err == nil {
+		t.Fatalf("expected error on release secret missing info section")
+	}
+
+	// 3b. Oversized gzip payload must fail closed with errHelmReleaseTooLarge.
+	var bombBuf bytes.Buffer
+	bw := gzip.NewWriter(&bombBuf)
+	zeros := make([]byte, 1<<20)
+	for i := 0; i < 33; i++ {
+		if _, err := bw.Write(zeros); err != nil {
+			t.Fatalf("bomb write: %v", err)
+		}
+	}
+	if err := bw.Close(); err != nil {
+		t.Fatalf("bomb close: %v", err)
+	}
+	bombSecret := &corev1.Secret{
+		Data: map[string][]byte{"release": []byte(base64.StdEncoding.EncodeToString(bombBuf.Bytes()))},
+	}
+	if _, err := decodeHelmReleaseSecret(bombSecret); err != errHelmReleaseTooLarge {
+		t.Fatalf("expected errHelmReleaseTooLarge for >32MiB gzip payload, got: %v", err)
+	}
+
+	// 4. Drift resources LRU cache isolation & superseded-RV eviction.
+	var cid [32]byte
+	cid[0] = 7
+	k1 := helmDriftCacheKey{ //nolint:gosec // test fixture name
+		clusterID: cid, namespace: "default", releaseName: "demo",
+		secretName: "sh.helm.release.v1.demo.v3", secretUID: "u1", secretRV: "10",
+	}
+	storeCachedHelmDriftResources(k1, []libsveltosv1beta1.ResourceSummaryResource{{Kind: "ConfigMap", Name: "cm1"}})
+	got, hit := lookupCachedHelmDriftResources(k1)
+	if !hit || len(got) != 1 || got[0].Name != "cm1" {
+		t.Fatalf("expected drift cache hit, got hit=%v res=%+v", hit, got)
+	}
+	k2 := k1
+	k2.secretRV = "11"
+	storeCachedHelmDriftResources(k2, []libsveltosv1beta1.ResourceSummaryResource{{Kind: "ConfigMap", Name: "cm2"}})
+	if _, oldHit := lookupCachedHelmDriftResources(k1); oldHit {
+		t.Fatalf("expected superseded drift cache RV to be evicted")
 	}
 }

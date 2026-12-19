@@ -657,7 +657,7 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 			}
 		}
 
-		dr, _, err := cacheEntry.DynamicResourceInterface(policy.GroupVersionKind(), policy.GetNamespace())
+		dr, mapping, err := cacheEntry.DynamicResourceInterface(policy.GroupVersionKind(), policy.GetNamespace())
 		if err != nil {
 			res.fatalErr = fmt.Errorf("%s: %w", errorPrefix, err)
 			return res
@@ -665,7 +665,8 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 
 		// Optimistic 1-RTT RV-guarded Server-Side Apply fast path: when this controller
 		// already applied this exact object for the same owner and reference, send SSA
-		// directly carrying the last server-confirmed ResourceVersion without a pre-GET.
+		// directly carrying the last server-confirmed ResourceVersion without a pre-GET,
+		// and decode only metadata.{uid,resourceVersion} from the PATCH response.
 		// Kubernetes enforces metadata.resourceVersion atomically on SSA: any external
 		// modification or ownership takeover fails with 409 Conflict without overwriting,
 		// and we fall back cleanly to CanDeployResource + UpdateResource.
@@ -704,15 +705,10 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 				addStaleResourceScopingAnnotations(policy, deployingToMgmtCluster, clusterSummary)
 
 				if data, encErr := runtime.Encode(unstructured.UnstructuredJSONScheme, policy); encErr == nil {
-					forceConflict := true
-					patchOpts := metav1.PatchOptions{
-						FieldManager: "application/apply-patch",
-						Force:        &forceConflict,
-					}
-					if updatedPolicy, patchErr := dr.Patch(ctx, policy.GetName(), types.ApplyPatchType, data, patchOpts); patchErr == nil && updatedPolicy != nil {
+					if updatedUID, updatedRV, patchErr := cacheEntry.PatchApplyMetadata(ctx, mapping, policy.GetNamespace(), policy.GetName(), data); patchErr == nil && updatedRV != "" {
 						cacheEntry.SetAppliedState(stateKey, k8scache.AppliedObjectState{
-							UID:             updatedPolicy.GetUID(),
-							ResourceVersion: updatedPolicy.GetResourceVersion(),
+							UID:             updatedUID,
+							ResourceVersion: updatedRV,
 							PolicyHash:      policyHash,
 							OwnerKind:       ownerKind,
 							OwnerNamespace:  ownerNS,
@@ -724,7 +720,7 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 						})
 						resource.LastAppliedTime = &metav1.Time{Time: time.Now()}
 						action := string(libsveltosv1beta1.NoResourceAction)
-						if updatedPolicy.GetUID() != prev.UID {
+						if updatedUID != prev.UID {
 							action = string(libsveltosv1beta1.CreateResourceAction)
 						} else if policyHash != prev.PolicyHash {
 							action = string(libsveltosv1beta1.UpdateResourceAction)
@@ -734,7 +730,7 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 							Action:   action,
 						})
 						return res
-					} else if patchErr != nil {
+					} else {
 						if apierrors.IsConflict(patchErr) {
 							cacheEntry.RecordAppliedConflict(stateKey, 5*time.Minute)
 						} else {

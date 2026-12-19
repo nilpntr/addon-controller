@@ -18,11 +18,13 @@ package controllers
 
 import (
 	"bytes"
+	"compress/gzip"
 	"container/list"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -3289,6 +3291,21 @@ func isChartInstallable(ch chartbase.Charter) bool {
 func getCurrentRelease(ctx context.Context, releaseName, releaseNamespace, kubeconfig string,
 	registryOptions *registryClientOptions, enableClientCache bool) (*releasev1.Release, error) {
 
+	if restCfg := restConfigFromContext(ctx); restCfg != nil {
+		if entry, err := k8scache.Default().Get(restCfg); err == nil {
+			rel, _, handled, fastErr := getLatestHelmReleaseBySecret(ctx, entry, releaseNamespace, releaseName)
+			if handled {
+				return rel, fastErr
+			}
+		}
+	}
+
+	return getCurrentReleaseViaHelm(ctx, releaseName, releaseNamespace, kubeconfig, registryOptions, enableClientCache)
+}
+
+func getCurrentReleaseViaHelm(ctx context.Context, releaseName, releaseNamespace, kubeconfig string,
+	registryOptions *registryClientOptions, enableClientCache bool) (*releasev1.Release, error) {
+
 	actionConfig, err := actionConfigInit(ctx, releaseNamespace, kubeconfig, registryOptions, enableClientCache)
 
 	if err != nil {
@@ -3509,6 +3526,183 @@ func latestHelmReleaseSecretMeta(ctx context.Context, entry *k8scache.Entry,
 	return &list.Items[bestIdx], bestVer, true, false
 }
 
+const maxHelmReleaseBytes = 32 << 20 // 32 MiB cap against malicious gzip-bomb Secrets
+
+// errHelmReleaseTooLarge signals a gzip-inflated release payload exceeding maxHelmReleaseBytes.
+// Callers fail closed rather than falling back to Helm's unbounded io.ReadAll decoder.
+var errHelmReleaseTooLarge = errors.New("helm release payload exceeds maximum decompressed size")
+
+// helmMagicGzip matches Helm's storage/driver/util.go gzip header check.
+var helmMagicGzip = []byte{0x1f, 0x8b, 0x08}
+
+// decodeHelmReleaseSecret decodes a single Helm v4 Secret storage object into a
+// *releasev1.Release identically to helm.sh/helm/v4/pkg/storage/driver/util.go:decodeRelease,
+// bounded against gzip bombs, allowing cold misses and drift collection to fetch and decode
+// only the latest revision instead of downloading and decoding every historical revision.
+func decodeHelmReleaseSecret(secret *corev1.Secret) (*releasev1.Release, error) {
+	if secret == nil {
+		return nil, errors.New("nil helm release secret")
+	}
+	raw, ok := secret.Data["release"]
+	if !ok || len(raw) == 0 {
+		return nil, errors.New("missing release data in secret")
+	}
+	b, err := base64.StdEncoding.DecodeString(string(raw))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > 3 && bytes.Equal(b[0:3], helmMagicGzip) {
+		r, gzErr := gzip.NewReader(bytes.NewReader(b))
+		if gzErr != nil {
+			return nil, gzErr
+		}
+		defer r.Close()
+		b, err = io.ReadAll(io.LimitReader(r, maxHelmReleaseBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(b) > maxHelmReleaseBytes {
+			return nil, errHelmReleaseTooLarge
+		}
+	} else if len(b) > maxHelmReleaseBytes {
+		return nil, errHelmReleaseTooLarge
+	}
+	var rls releasev1.Release
+	if err := json.Unmarshal(b, &rls); err != nil {
+		return nil, err
+	}
+	if rls.Info == nil {
+		return nil, errors.New("helm release secret missing info section")
+	}
+	rls.Labels = secret.Labels
+	return &rls, nil
+}
+
+// getLatestHelmReleaseBySecret finds the highest-version Helm release Secret via a
+// PartialObjectMetadata list and fetches+decodes ONLY that single Secret, avoiding
+// Helm Storage.Last/Secrets.Query downloading and decoding all historical revisions.
+// Returns handled=false when the caller should fall back to action.NewGet.
+func getLatestHelmReleaseBySecret(ctx context.Context, entry *k8scache.Entry,
+	releaseNamespace, releaseName string) (rel *releasev1.Release, latest *metav1.PartialObjectMetadata, handled bool, err error) {
+
+	if entry == nil || entry.Clientset == nil {
+		return nil, nil, false, nil
+	}
+	metaObj, latestVer, ok, notFound := latestHelmReleaseSecretMeta(ctx, entry, releaseNamespace, releaseName)
+	if notFound {
+		return nil, nil, true, driver.ErrReleaseNotFound
+	}
+	if !ok || metaObj == nil {
+		return nil, nil, false, nil
+	}
+	secret, getErr := entry.Clientset.CoreV1().Secrets(releaseNamespace).Get(ctx, metaObj.Name, metav1.GetOptions{})
+	if getErr != nil {
+		return nil, nil, false, nil
+	}
+	decoded, decErr := decodeHelmReleaseSecret(secret)
+	if errors.Is(decErr, errHelmReleaseTooLarge) {
+		return nil, nil, true, decErr
+	}
+	if decErr != nil || decoded == nil || decoded.Version != latestVer || decoded.Name != releaseName {
+		return nil, nil, false, nil
+	}
+	// Carry the exact UID/RV observed on the Secret that was decoded.
+	resolvedMeta := &metav1.PartialObjectMetadata{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            secret.Name,
+			Namespace:       secret.Namespace,
+			UID:             secret.UID,
+			ResourceVersion: secret.ResourceVersion,
+		},
+	}
+	return decoded, resolvedMeta, true, nil
+}
+
+type helmDriftCacheKey struct {
+	clusterID   [32]byte
+	namespace   string
+	releaseName string
+	secretName  string
+	secretUID   string
+	secretRV    string
+}
+
+type helmDriftScopeKey struct {
+	clusterID   [32]byte
+	namespace   string
+	releaseName string
+}
+
+type helmDriftLRUEntry struct {
+	key       helmDriftCacheKey
+	scope     helmDriftScopeKey
+	resources []libsveltosv1beta1.ResourceSummaryResource
+}
+
+var (
+	helmDriftCacheMu     sync.Mutex
+	helmDriftCache       = make(map[helmDriftCacheKey]*list.Element)
+	helmDriftLatestScope = make(map[helmDriftScopeKey]helmDriftCacheKey)
+	helmDriftCacheLRU    = list.New()
+)
+
+func lookupCachedHelmDriftResources(key helmDriftCacheKey) ([]libsveltosv1beta1.ResourceSummaryResource, bool) {
+	helmDriftCacheMu.Lock()
+	var cached []libsveltosv1beta1.ResourceSummaryResource
+	var ok bool
+	if elem, exists := helmDriftCache[key]; exists {
+		helmDriftCacheLRU.MoveToFront(elem)
+		cached = elem.Value.(*helmDriftLRUEntry).resources
+		ok = true
+	}
+	helmDriftCacheMu.Unlock()
+	if !ok {
+		return nil, false
+	}
+	out := make([]libsveltosv1beta1.ResourceSummaryResource, len(cached))
+	copy(out, cached)
+	return out, true
+}
+
+func storeCachedHelmDriftResources(key helmDriftCacheKey, resources []libsveltosv1beta1.ResourceSummaryResource) {
+	cp := make([]libsveltosv1beta1.ResourceSummaryResource, len(resources))
+	copy(cp, resources)
+	scope := helmDriftScopeKey{
+		clusterID:   key.clusterID,
+		namespace:   key.namespace,
+		releaseName: key.releaseName,
+	}
+	helmDriftCacheMu.Lock()
+	defer helmDriftCacheMu.Unlock()
+	if prevKey, hasPrev := helmDriftLatestScope[scope]; hasPrev && prevKey != key {
+		if prevElem, ok := helmDriftCache[prevKey]; ok {
+			helmDriftCacheLRU.Remove(prevElem)
+			delete(helmDriftCache, prevKey)
+		}
+	}
+	if elem, ok := helmDriftCache[key]; ok {
+		elem.Value.(*helmDriftLRUEntry).resources = cp
+		helmDriftCacheLRU.MoveToFront(elem)
+		helmDriftLatestScope[scope] = key
+		return
+	}
+	for helmDriftCacheLRU.Len() >= maxCachedHelmReleaseInfos {
+		oldest := helmDriftCacheLRU.Back()
+		if oldest == nil {
+			break
+		}
+		helmDriftCacheLRU.Remove(oldest)
+		oldEntry := oldest.Value.(*helmDriftLRUEntry)
+		delete(helmDriftCache, oldEntry.key)
+		if cur, ok := helmDriftLatestScope[oldEntry.scope]; ok && cur == oldEntry.key {
+			delete(helmDriftLatestScope, oldEntry.scope)
+		}
+	}
+	elem := helmDriftCacheLRU.PushFront(&helmDriftLRUEntry{key: key, scope: scope, resources: cp})
+	helmDriftCache[key] = elem
+	helmDriftLatestScope[scope] = key
+}
+
 func getReleaseInfo(ctx context.Context, releaseName, releaseNamespace, kubeconfig string,
 	registryOptions *registryClientOptions, enableClientCache bool) (*releaseInfo, error) {
 
@@ -3534,13 +3728,33 @@ func getReleaseInfo(ctx context.Context, releaseName, releaseNamespace, kubeconf
 				if cached, hit := lookupCachedHelmReleaseInfo(cacheKey); hit {
 					return cached, nil
 				}
+				// Cold miss: fetch and decode ONLY the single latest release Secret instead of
+				// running Helm Storage.Last / Secrets.Query over every historical revision.
+				if entry.Clientset != nil {
+					if secret, getErr := entry.Clientset.CoreV1().Secrets(releaseNamespace).Get(ctx, latest.Name, metav1.GetOptions{}); getErr == nil {
+						decoded, decErr := decodeHelmReleaseSecret(secret)
+						if errors.Is(decErr, errHelmReleaseTooLarge) {
+							return nil, decErr
+						}
+						if decErr == nil && decoded != nil && decoded.Version == latestVer && decoded.Name == releaseName {
+							info := releaseToReleaseInfo(decoded)
+							if secret.UID != "" && secret.ResourceVersion != "" {
+								resolvedKey := cacheKey
+								resolvedKey.secretUID = string(secret.UID)
+								resolvedKey.secretRV = secret.ResourceVersion
+								storeCachedHelmReleaseInfo(resolvedKey, info)
+							}
+							return info, nil
+						}
+					}
+				}
 				expectedVersion = latestVer
 				canCache = true
 			}
 		}
 	}
 
-	currentRelease, err := getCurrentRelease(ctx, releaseName, releaseNamespace, kubeconfig, registryOptions, enableClientCache)
+	currentRelease, err := getCurrentReleaseViaHelm(ctx, releaseName, releaseNamespace, kubeconfig, registryOptions, enableClientCache)
 	if err != nil {
 		return nil, err
 	}
@@ -4455,52 +4669,102 @@ func collectResourcesFromManagedHelmChartsForDriftDetection(ctx context.Context,
 		l.V(logs.LogDebug).Info("collecting resources for helm chart")
 		// Conflicts are already resolved by the time this is invoked. So it is safe to call CanManageChart
 		if chartManager.CanManageChart(clusterSummary, instantiatedChart) {
-			credentialsPath, caPath, err := getCredentialsAndCAFiles(ctx, c, clusterSummary, instantiatedChart)
-			if err != nil {
-				logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to process credentials %v", err))
-				return nil, err
+			var sveltosResources []libsveltosv1beta1.ResourceSummaryResource
+			fastHandled := false
+
+			if restCfg := restConfigFromContext(ctx); restCfg != nil {
+				if entry, entryErr := k8scache.Default().Get(restCfg); entryErr == nil {
+					latest, latestVer, metaOK, notFound := latestHelmReleaseSecretMeta(ctx, entry,
+						instantiatedChart.ReleaseNamespace, instantiatedChart.ReleaseName)
+					if notFound {
+						return nil, driver.ErrReleaseNotFound
+					}
+					if metaOK {
+						driftKey := helmDriftCacheKey{
+							clusterID:   entry.Identity,
+							namespace:   instantiatedChart.ReleaseNamespace,
+							releaseName: instantiatedChart.ReleaseName,
+							secretName:  latest.Name,
+							secretUID:   string(latest.UID),
+							secretRV:    latest.ResourceVersion,
+						}
+						if cachedRes, hit := lookupCachedHelmDriftResources(driftKey); hit {
+							sveltosResources = cachedRes
+							fastHandled = true
+						} else if entry.Clientset != nil {
+							if secret, getErr := entry.Clientset.CoreV1().Secrets(instantiatedChart.ReleaseNamespace).Get(ctx, latest.Name, metav1.GetOptions{}); getErr == nil {
+								decoded, decErr := decodeHelmReleaseSecret(secret)
+								if errors.Is(decErr, errHelmReleaseTooLarge) {
+									return nil, decErr
+								}
+								if decErr == nil && decoded != nil && decoded.Version == latestVer && decoded.Name == instantiatedChart.ReleaseName {
+									resources, colErr := collectHelmContent(decoded, install, false, false, logger)
+									if colErr != nil {
+										return nil, colErr
+									}
+									sveltosResources = unstructuredToSveltosResources(resources)
+									if secret.UID != "" && secret.ResourceVersion != "" {
+										driftKey.secretUID = string(secret.UID)
+										driftKey.secretRV = secret.ResourceVersion
+										storeCachedHelmDriftResources(driftKey, sveltosResources)
+									}
+									fastHandled = true
+								}
+							}
+						}
+					}
+				}
 			}
 
-			registryOptions := &registryClientOptions{
-				credentialsPath: credentialsPath, caPath: caPath,
-				skipTLSVerify: getInsecureSkipTLSVerify(instantiatedChart),
-				plainHTTP:     getPlainHTTP(instantiatedChart),
+			if !fastHandled {
+				credentialsPath, caPath, err := getCredentialsAndCAFiles(ctx, c, clusterSummary, instantiatedChart)
+				if err != nil {
+					logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to process credentials %v", err))
+					return nil, err
+				}
+
+				registryOptions := &registryClientOptions{
+					credentialsPath: credentialsPath, caPath: caPath,
+					skipTLSVerify: getInsecureSkipTLSVerify(instantiatedChart),
+					plainHTTP:     getPlainHTTP(instantiatedChart),
+				}
+
+				actionConfig, err := actionConfigInit(ctx, instantiatedChart.ReleaseNamespace, kubeconfig, registryOptions,
+					getEnableClientCacheValue(instantiatedChart.Options))
+				if credentialsPath != "" {
+					os.Remove(credentialsPath)
+				}
+				if caPath != "" {
+					os.Remove(caPath)
+				}
+				if err != nil {
+					return nil, err
+				}
+
+				getObject := action.NewGet(actionConfig)
+				rawResults, err := getObject.Run(instantiatedChart.ReleaseName)
+				if err != nil {
+					return nil, err
+				}
+				results, ok := rawResults.(*releasev1.Release)
+				if !ok {
+					return nil, fmt.Errorf("unexpected release type %T", rawResults)
+				}
+
+				resources, err := collectHelmContent(results, install, false, false, logger)
+				if err != nil {
+					return nil, err
+				}
+				sveltosResources = unstructuredToSveltosResources(resources)
 			}
 
-			actionConfig, err := actionConfigInit(ctx, instantiatedChart.ReleaseNamespace, kubeconfig, registryOptions,
-				getEnableClientCacheValue(instantiatedChart.Options))
-			if credentialsPath != "" {
-				os.Remove(credentialsPath)
-			}
-			if caPath != "" {
-				os.Remove(caPath)
-			}
-			if err != nil {
-				return nil, err
-			}
-
-			getObject := action.NewGet(actionConfig)
-			rawResults, err := getObject.Run(instantiatedChart.ReleaseName)
-			if err != nil {
-				return nil, err
-			}
-			results, ok := rawResults.(*releasev1.Release)
-			if !ok {
-				return nil, fmt.Errorf("unexpected release type %T", rawResults)
-			}
-
-			resources, err := collectHelmContent(results, install, false, false, logger)
-			if err != nil {
-				return nil, err
-			}
-
-			l.V(logs.LogDebug).Info(fmt.Sprintf("found %d resources", len(resources)))
+			l.V(logs.LogDebug).Info(fmt.Sprintf("found %d resources", len(sveltosResources)))
 
 			helmInfo := libsveltosv1beta1.HelmResources{
 				ChartName:        chartNameForResourceSummary(instantiatedChart),
 				ReleaseName:      instantiatedChart.ReleaseName,
 				ReleaseNamespace: instantiatedChart.ReleaseNamespace,
-				Resources:        unstructuredToSveltosResources(resources),
+				Resources:        sveltosResources,
 			}
 
 			helmResources = append(helmResources, helmInfo)

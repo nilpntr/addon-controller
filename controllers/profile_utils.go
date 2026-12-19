@@ -1908,6 +1908,8 @@ func reconcileDeleteCommon(ctx context.Context, c client.Client, profileScope *s
 			if waitErr := getWaitingForPausedClustersError(ctx, c, profileScope, logger); waitErr != nil {
 				return waitErr
 			}
+			logger.V(logs.LogDebug).Info("waiting for ClusterSummaries to finish terminating")
+			return err
 		}
 		logger.V(logs.LogInfo).Error(err, "failed to clean ClusterSummaries")
 		return err

@@ -18,15 +18,19 @@ package k8scache
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	memory "k8s.io/client-go/discovery/cached"
 	fakediscovery "k8s.io/client-go/discovery/fake"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/restmapper"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -122,5 +126,81 @@ func TestResettableEntryMapperClearsMappingCacheAndBumpsGen(t *testing.T) {
 	}
 	if remaining != 0 {
 		t.Fatalf("expected mappings cleared on ResettableMapper.Reset, got %d entries", remaining)
+	}
+}
+
+func TestShardedHTTPClientAndPatchApplyMetadata(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/namespaces/default/configmaps/cm-conflict" {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Conflict","code":409,"message":"conflict"}`))
+			return
+		}
+		if r.Method != http.MethodPatch ||
+			r.URL.Path != "/api/v1/namespaces/default/configmaps/cm-ok" ||
+			r.URL.Query().Get("fieldManager") != "application/apply-patch" ||
+			r.URL.Query().Get("force") != "true" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-ok","namespace":"default","uid":"uid-42","resourceVersion":"777"},"data":{"big":"ignored"}}`))
+	}))
+	defer srv.Close()
+
+	cfg := &rest.Config{
+		Host:            srv.URL,
+		TLSClientConfig: rest.TLSClientConfig{Insecure: true},
+		QPS:             100,
+		Burst:           200,
+	}
+	entry, err := buildEntry(cfg, nil, true)
+	if err != nil {
+		t.Fatalf("buildEntry failed: %v", err)
+	}
+	defer clearShardedPools()
+
+	sharded1, ok := entry.baseTransport.(*shardedRoundTripper)
+	if !ok {
+		t.Fatalf("expected baseTransport to be *shardedRoundTripper, got %T", entry.baseTransport)
+	}
+	if entry.Config.RateLimiter == nil {
+		t.Fatalf("expected shared per-Entry RateLimiter to be initialized")
+	}
+
+	// Second tenant with same TLS identity must share the same 4-shard transport pool.
+	cfg2 := rest.CopyConfig(cfg)
+	cfg2.Impersonate.UserName = "system:serviceaccount:tenant-b:admin"
+	entry2, err := buildEntry(cfg2, nil, true)
+	if err != nil {
+		t.Fatalf("buildEntry tenant2 failed: %v", err)
+	}
+	if entry2.baseTransport != sharded1 {
+		t.Fatalf("expected tenants with same TLS identity to share sharded transport pool")
+	}
+
+	mapping := &meta.RESTMapping{
+		Resource: schema.GroupVersionResource{Version: "v1", Resource: "configmaps"},
+		Scope:    meta.RESTScopeNamespace,
+	}
+	uid, rv, err := entry.PatchApplyMetadata(t.Context(), mapping, "default", "cm-ok", []byte(`{"apiVersion":"v1","kind":"ConfigMap"}`))
+	if err != nil {
+		t.Fatalf("PatchApplyMetadata ok failed: %v", err)
+	}
+	if uid != "uid-42" || rv != "777" {
+		t.Fatalf("unexpected uid/rv: got uid=%q rv=%q", uid, rv)
+	}
+
+	_, _, err = entry.PatchApplyMetadata(t.Context(), mapping, "default", "cm-conflict", []byte(`{}`))
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("expected 409 Conflict StatusError, got: %v", err)
+	}
+
+	// Path-segment traversal and missing namespace on namespaced resource must be rejected.
+	if _, _, err = entry.PatchApplyMetadata(t.Context(), mapping, "default", "../escape", []byte(`{}`)); err == nil {
+		t.Fatalf("expected error for path traversal name")
+	}
+	if _, _, err = entry.PatchApplyMetadata(t.Context(), mapping, "", "cm-ok", []byte(`{}`)); err == nil {
+		t.Fatalf("expected error for empty namespace on namespaced resource")
 	}
 }

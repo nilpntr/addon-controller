@@ -27,12 +27,19 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
+	"net"
 	"net/http"
+	"os"
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,6 +49,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/client-go/discovery"
 	memory "k8s.io/client-go/discovery/cached"
 	"k8s.io/client-go/dynamic"
@@ -49,6 +57,8 @@ import (
 	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/restmapper"
+	"k8s.io/client-go/transport"
+	"k8s.io/client-go/util/flowcontrol"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
@@ -61,6 +71,7 @@ const (
 	knownNamespaceTTL  = 60 * time.Second
 	maxKnownNamespaces = 512
 	maxAppliedStates   = 4096
+	remoteHTTP2Shards  = 4
 )
 
 // AppliedObjectKey identifies a Kubernetes object within one target cluster Entry.
@@ -99,7 +110,9 @@ type Entry struct {
 	CachedDiscovery discovery.CachedDiscoveryInterface
 	Mapper          *restmapper.DeferredDiscoveryRESTMapper
 
+	rawREST       rest.Interface
 	baseTransport http.RoundTripper
+	ownsTransport bool
 
 	resetMu   sync.Mutex
 	lastReset time.Time
@@ -119,11 +132,11 @@ type Entry struct {
 	appliedCooldowns map[AppliedObjectKey]time.Time
 }
 
-// closeIdle closes idle network connections when an entry is evicted or cleared.
-// Also closes on the captured raw baseTransport so wrappers like libsveltos's
-// authInvalidatingTransport (which do not forward CloseIdleConnections) cannot block it.
+// closeIdle closes idle network connections when an entry that owns a private
+// transport is evicted or cleared. Entries sharing a TLS-keyed transport pool or
+// client-go's global TLS cache leave shared sockets untouched for live peers.
 func (e *Entry) closeIdle() {
-	if e == nil {
+	if e == nil || !e.ownsTransport {
 		return
 	}
 	if e.HTTPClient != nil {
@@ -364,6 +377,66 @@ func (e *Entry) ForceResetDiscovery() {
 	e.Mapper.Reset()
 	e.clearMappingCache()
 	e.lastReset = time.Now()
+}
+
+// PatchApplyMetadata sends a Server-Side Apply PATCH (application/apply-patch+yaml) and
+// decodes only metadata.uid and metadata.resourceVersion from the JSON response, avoiding
+// full unstructured map allocations (~24% CPU in production profiles).
+func (e *Entry) PatchApplyMetadata(ctx context.Context, mapping *meta.RESTMapping,
+	namespace, name string, data []byte) (uid types.UID, resourceVersion string, err error) {
+	if e == nil || e.rawREST == nil || mapping == nil {
+		return "", "", errors.New("k8scache: missing REST client or mapping for PatchApplyMetadata")
+	}
+	if name == "" {
+		return "", "", errors.New("k8scache: empty object name")
+	}
+	if errs := rest.IsValidPathSegmentName(name); len(errs) > 0 {
+		return "", "", fmt.Errorf("k8scache: invalid object name %q: %s", name, strings.Join(errs, "; "))
+	}
+	var segs []string
+	if mapping.Resource.Group == "" {
+		segs = []string{"api", mapping.Resource.Version}
+	} else {
+		segs = []string{"apis", mapping.Resource.Group, mapping.Resource.Version}
+	}
+	if mapping.Scope.Name() == meta.RESTScopeNameNamespace {
+		if namespace == "" {
+			return "", "", errors.New("k8scache: empty namespace for namespaced resource")
+		}
+		if errs := rest.IsValidPathSegmentName(namespace); len(errs) > 0 {
+			return "", "", fmt.Errorf("k8scache: invalid namespace %q: %s", namespace, strings.Join(errs, "; "))
+		}
+		segs = append(segs, "namespaces", namespace)
+	}
+	segs = append(segs, mapping.Resource.Resource, name)
+
+	res := e.rawREST.Patch(types.ApplyPatchType).
+		AbsPath(segs...).
+		Param("fieldManager", "application/apply-patch").
+		Param("force", "true").
+		SetHeader("Accept", "application/json").
+		Body(data).
+		Do(ctx)
+	if err = res.Error(); err != nil {
+		return "", "", err
+	}
+	raw, err := res.Raw()
+	if err != nil {
+		return "", "", err
+	}
+	var metaResp struct {
+		Metadata struct {
+			UID             types.UID `json:"uid"`
+			ResourceVersion string    `json:"resourceVersion"`
+		} `json:"metadata"`
+	}
+	if unmarshalErr := json.Unmarshal(raw, &metaResp); unmarshalErr != nil {
+		return "", "", unmarshalErr
+	}
+	if metaResp.Metadata.ResourceVersion == "" {
+		return "", "", errors.New("k8scache: empty resourceVersion in SSA patch response")
+	}
+	return metaResp.Metadata.UID, metaResp.Metadata.ResourceVersion, nil
 }
 
 // GetControllerClient returns a cached controller-runtime client.Client sharing
@@ -655,7 +728,7 @@ func (c *Cache) Get(cfg *rest.Config) (*Entry, error) {
 		return nil, errors.New("k8scache: nil rest.Config")
 	}
 	if !isCacheable(cfg) {
-		return buildEntry(cfg, nil)
+		return buildEntry(cfg, nil, false)
 	}
 
 	key := ConfigKey(cfg)
@@ -691,7 +764,7 @@ func (c *Cache) Get(cfg *rest.Config) (*Entry, error) {
 				c.invalidateEntry(key, target)
 			}
 		}
-		entry, buildErr := buildEntry(cfg, onUnauthorized)
+		entry, buildErr := buildEntry(cfg, onUnauthorized, true)
 		if buildErr != nil {
 			return nil, buildErr
 		}
@@ -757,21 +830,27 @@ func (c *Cache) Invalidate(cfg *rest.Config) {
 
 // invalidateEntry removes key only if its currently cached entry matches target,
 // preventing a delayed 401 on an old entry from evicting a newer replacement entry.
-// It intentionally does not call closeIdle() because client-go shares the base transport
-// across entries with the same TLS identity (e.g. healthy tenants on the same cluster).
+// Only closes idle connections when the entry owns its private sharded transports
+// (never closing client-go's globally shared TLS transport on 401).
 func (c *Cache) invalidateEntry(key [32]byte, target *Entry) {
+	var removed *Entry
 	c.mu.Lock()
 	if elem, ok := c.entries[key]; ok {
 		node := elem.Value.(*cacheNode)
 		if node.entry == target {
 			c.lru.Remove(elem)
 			delete(c.entries, key)
+			removed = node.entry
 		}
 	}
 	c.mu.Unlock()
+	if removed != nil && removed.ownsTransport {
+		removed.closeIdle()
+	}
 }
 
-// Clear removes all cached entries (useful in tests).
+// Clear removes all cached entries (useful in tests) and closes idle connections on
+// both private and shared sharded HTTP/2 transport pools.
 func (c *Cache) Clear() {
 	c.mu.Lock()
 	oldEntries := make([]*Entry, 0, len(c.entries))
@@ -784,6 +863,7 @@ func (c *Cache) Clear() {
 	for _, e := range oldEntries {
 		e.closeIdle()
 	}
+	clearShardedPools()
 }
 
 // authEvictingTransport evicts the k8scache entry when any request receives HTTP 401
@@ -814,10 +894,203 @@ func (t *authEvictingTransport) WrappedRoundTripper() http.RoundTripper {
 	return t.base
 }
 
-func buildEntry(src *rest.Config, onUnauthorized func()) (*Entry, error) {
+// shardedRoundTripper spreads concurrent HTTP/2 requests across N independent
+// *http.Transport instances (each with its own TCP socket) to avoid single-connection
+// TCP head-of-line blocking and slow-start waves on cross-region clusters (e.g. EKS).
+type shardedRoundTripper struct {
+	shards []*http.Transport
+	next   atomic.Uint64
+}
+
+func (s *shardedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	idx := s.next.Add(1) - 1
+	return s.shards[idx%uint64(len(s.shards))].RoundTrip(req)
+}
+
+func (s *shardedRoundTripper) CloseIdleConnections() {
+	for _, tr := range s.shards {
+		tr.CloseIdleConnections()
+	}
+}
+
+type shardedPoolKey struct {
+	tlsHash            [32]byte
+	disableCompression bool
+	dialHolder         *transport.DialHolder
+}
+
+var (
+	shardedPoolMu sync.Mutex
+	shardedPools  = make(map[shardedPoolKey]*shardedRoundTripper)
+)
+
+func computeShardedPoolKey(tcfg *transport.Config) shardedPoolKey {
+	h := sha256.New()
+	writeStr := func(s string) {
+		var lb [8]byte
+		binary.LittleEndian.PutUint64(lb[:], uint64(len(s)))
+		_, _ = h.Write(lb[:])
+		_, _ = h.Write([]byte(s))
+	}
+	writeBytes := func(b []byte) {
+		var lb [8]byte
+		binary.LittleEndian.PutUint64(lb[:], uint64(len(b)))
+		_, _ = h.Write(lb[:])
+		_, _ = h.Write(b)
+	}
+	if tcfg.TLS.Insecure {
+		_, _ = h.Write([]byte{1})
+	} else {
+		_, _ = h.Write([]byte{0})
+	}
+	writeStr(tcfg.TLS.ServerName)
+	writeBytes(tcfg.TLS.CAData)
+	writeBytes(tcfg.TLS.CertData)
+	writeBytes(tcfg.TLS.KeyData)
+	for _, p := range tcfg.TLS.NextProtos {
+		writeStr(p)
+	}
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return shardedPoolKey{
+		tlsHash:            sum,
+		disableCompression: tcfg.DisableCompression,
+		dialHolder:         tcfg.DialHolder,
+	}
+}
+
+func clearShardedPools() {
+	shardedPoolMu.Lock()
+	old := make([]*shardedRoundTripper, 0, len(shardedPools))
+	for _, p := range shardedPools {
+		old = append(old, p)
+	}
+	clear(shardedPools)
+	shardedPoolMu.Unlock()
+	for _, p := range old {
+		p.CloseIdleConnections()
+	}
+}
+
+func getOrCreateShardedPool(transportCfg *transport.Config) (*shardedRoundTripper, error) {
+	key := computeShardedPoolKey(transportCfg)
+	shardedPoolMu.Lock()
+	if existing, ok := shardedPools[key]; ok {
+		shardedPoolMu.Unlock()
+		return existing, nil
+	}
+	shardedPoolMu.Unlock()
+
+	tlsCfg, err := transport.TLSConfigFor(transportCfg)
+	if err != nil {
+		return nil, err
+	}
+
+	dialCtx := (&net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	if transportCfg.DialHolder != nil && transportCfg.DialHolder.Dial != nil {
+		// Preserve client-go's exec.Authenticator connrotation dialer so EKS ExecProvider
+		// clusters get the 4-shard HTTP/2 pool AND clean connection rotation.
+		dialCtx = transportCfg.DialHolder.Dial
+	}
+	proxier := utilnet.NewProxierWithNoProxyCIDR(http.ProxyFromEnvironment)
+
+	shards := make([]*http.Transport, remoteHTTP2Shards)
+	for i := range shards {
+		var shardTLS *tls.Config
+		if tlsCfg != nil {
+			shardTLS = tlsCfg.Clone()
+		}
+		shards[i] = &http.Transport{
+			Proxy:                 proxier,
+			DialContext:           dialCtx,
+			TLSClientConfig:       shardTLS,
+			DisableCompression:    transportCfg.DisableCompression,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          32,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			HTTP2: &http.HTTP2Config{
+				// Proactively probe idle HTTP/2 sockets so NAT/NLB idle timeouts (e.g. AWS EKS)
+				// are detected before a burst of concurrent PATCHes hits a dead connection.
+				SendPingTimeout: 30 * time.Second,
+				PingTimeout:     15 * time.Second,
+			},
+		}
+	}
+	created := &shardedRoundTripper{shards: shards}
+
+	shardedPoolMu.Lock()
+	if existing, ok := shardedPools[key]; ok {
+		shardedPoolMu.Unlock()
+		created.CloseIdleConnections()
+		return existing, nil
+	}
+	if len(shardedPools) >= maxCacheEntries {
+		clear(shardedPools)
+	}
+	shardedPools[key] = created
+	shardedPoolMu.Unlock()
+	return created, nil
+}
+
+func newShardedHTTPClient(cfg *rest.Config) (*http.Client, http.RoundTripper, bool, error) {
+	if os.Getenv("DISABLE_HTTP2") != "" {
+		return nil, nil, false, nil
+	}
+	if len(cfg.NextProtos) > 0 && !slices.Contains(cfg.NextProtos, "h2") {
+		return nil, nil, false, nil
+	}
+	transportCfg, err := cfg.TransportConfig()
+	if err != nil {
+		return nil, nil, false, err
+	}
+	// Fall back to client-go's standard transport whenever custom transports/proxies,
+	// dynamic GetCert callbacks, or on-disk CA/cert file rotation are in use.
+	if transportCfg.Transport != nil ||
+		transportCfg.Proxy != nil ||
+		transportCfg.TLS.GetCertHolder != nil ||
+		transportCfg.TLS.ReloadTLSFiles ||
+		transportCfg.TLS.ReloadCAFiles ||
+		transportCfg.TLS.CAFile != "" ||
+		transportCfg.TLS.CertFile != "" ||
+		transportCfg.TLS.KeyFile != "" {
+		return nil, nil, false, nil
+	}
+	base, err := getOrCreateShardedPool(transportCfg)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	rt, err := transport.HTTPWrappersForConfig(transportCfg, base)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return &http.Client{
+		Transport: rt,
+		Timeout:   cfg.Timeout,
+	}, base, true, nil
+}
+
+func buildEntry(src *rest.Config, onUnauthorized func(), allowSharding bool) (*Entry, error) {
 	cfg := rest.CopyConfig(src)
 	if cfg.Timeout == 0 {
 		cfg.Timeout = defaultHTTPTimeout
+	}
+
+	// Compute stable identity before attaching a shared per-Entry RateLimiter so all
+	// sub-clients (Dynamic, rawREST, Metadata, Clientset, Discovery) share ONE configured
+	// QPS/Burst token bucket instead of multiplying effective burst 4-5x.
+	identity := ConfigKey(cfg)
+	if cfg.RateLimiter == nil && cfg.QPS > 0 {
+		burst := cfg.Burst
+		if burst <= 0 {
+			burst = 1
+		}
+		cfg.RateLimiter = flowcontrol.NewTokenBucketRateLimiter(cfg.QPS, burst)
 	}
 
 	// Capture the raw base transport before any existing WrapTransport (such as
@@ -844,14 +1117,38 @@ func buildEntry(src *rest.Config, onUnauthorized func()) (*Entry, error) {
 		return sveltosotel.WrapTransport("k8scache", rt)
 	}
 
-	httpClient, err := rest.HTTPClientFor(cfg)
-	if err != nil {
-		return nil, err
+	var (
+		httpClient *http.Client
+		usedShared bool
+		err        error
+	)
+	if allowSharding && cfg.Transport == nil && cfg.Dial == nil && cfg.Proxy == nil {
+		var shardedBase http.RoundTripper
+		httpClient, shardedBase, usedShared, err = newShardedHTTPClient(cfg)
+		if err != nil {
+			return nil, err
+		}
+		if usedShared {
+			capturedBase = shardedBase
+		}
+	}
+	if httpClient == nil {
+		httpClient, err = rest.HTTPClientFor(cfg)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	dynClient, err := dynamic.NewForConfigAndClient(cfg, httpClient)
 	if err != nil {
-		httpClient.CloseIdleConnections()
+		return nil, err
+	}
+
+	rawCfg := dynamic.ConfigFor(cfg)
+	rawCfg.GroupVersion = nil
+	rawCfg.APIPath = "/if-you-see-this-search-for-the-break"
+	rawREST, err := rest.UnversionedRESTClientForConfigAndClient(rawCfg, httpClient)
+	if err != nil {
 		return nil, err
 	}
 
@@ -865,25 +1162,21 @@ func buildEntry(src *rest.Config, onUnauthorized func()) (*Entry, error) {
 	watchCfg.Timeout = 0
 	watchDynClient, err := dynamic.NewForConfigAndClient(watchCfg, watchHTTPClient)
 	if err != nil {
-		httpClient.CloseIdleConnections()
 		return nil, err
 	}
 
 	metaClient, err := metadata.NewForConfigAndClient(cfg, httpClient)
 	if err != nil {
-		httpClient.CloseIdleConnections()
 		return nil, err
 	}
 
 	clientset, err := kubernetes.NewForConfigAndClient(cfg, httpClient)
 	if err != nil {
-		httpClient.CloseIdleConnections()
 		return nil, err
 	}
 
 	dc, err := discovery.NewDiscoveryClientForConfigAndClient(cfg, httpClient)
 	if err != nil {
-		httpClient.CloseIdleConnections()
 		return nil, err
 	}
 
@@ -891,7 +1184,7 @@ func buildEntry(src *rest.Config, onUnauthorized func()) (*Entry, error) {
 	mapper := restmapper.NewDeferredDiscoveryRESTMapper(cachedDC)
 
 	return &Entry{
-		Identity:        ConfigKey(cfg),
+		Identity:        identity,
 		Config:          cfg,
 		HTTPClient:      httpClient,
 		Dynamic:         dynClient,
@@ -901,7 +1194,9 @@ func buildEntry(src *rest.Config, onUnauthorized func()) (*Entry, error) {
 		Clientset:       clientset,
 		CachedDiscovery: cachedDC,
 		Mapper:          mapper,
+		rawREST:         rawREST,
 		baseTransport:   capturedBase,
+		ownsTransport:   false,
 		mappings:        make(map[schema.GroupVersionKind]*meta.RESTMapping),
 		ctrlClients:     make(map[*runtime.Scheme]client.Client),
 	}, nil
