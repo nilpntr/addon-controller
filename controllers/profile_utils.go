@@ -421,31 +421,39 @@ func updateClusterConfigurationOwnerReferences(ctx context.Context, c client.Cli
 			latest = currentClusterConfiguration
 			return nil
 		}
-		// Patch only metadata.ownerReferences with optimistic lock, replacing any stale-UID
-		// entry for the same (Kind, Name) after a delete/recreate.
-		before := &configv1beta1.ClusterConfiguration{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace:       currentClusterConfiguration.Namespace,
-				Name:            currentClusterConfiguration.Name,
-				ResourceVersion: currentClusterConfiguration.ResourceVersion,
-				OwnerReferences: slices.Clone(currentClusterConfiguration.OwnerReferences),
-			},
-		}
-		patched := before.DeepCopy()
-		filtered := make([]metav1.OwnerReference, 0, len(patched.OwnerReferences)+1)
-		for i := range patched.OwnerReferences {
-			ref := patched.OwnerReferences[i]
+		// Replace any stale-UID entry for the same (Kind, Name) after a delete/recreate.
+		// Uses c.Update (not Patch) to stay within the upstream ClusterRole verbs for
+		// clusterconfigurations. When talking to a real apiserver with the /status
+		// subresource, omit Status from the PUT body so only metadata is serialized.
+		filtered := make([]metav1.OwnerReference, 0, len(currentClusterConfiguration.OwnerReferences)+1)
+		for i := range currentClusterConfiguration.OwnerReferences {
+			ref := currentClusterConfiguration.OwnerReferences[i]
 			if ref.Kind == ownerRef.Kind && ref.Name == ownerRef.Name {
 				continue
 			}
 			filtered = append(filtered, ref)
 		}
-		patched.OwnerReferences = append(filtered, ownerRef)
-		if err := c.Patch(ctx, patched, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-			return err
+		filtered = append(filtered, ownerRef)
+		var updated *configv1beta1.ClusterConfiguration
+		if clusterops.HasClusterConfigurationAPIReader(c) {
+			metaOnly := &configv1beta1.ClusterConfiguration{
+				TypeMeta:   currentClusterConfiguration.TypeMeta,
+				ObjectMeta: *currentClusterConfiguration.ObjectMeta.DeepCopy(),
+			}
+			metaOnly.OwnerReferences = filtered
+			if err := c.Update(ctx, metaOnly); err != nil {
+				return err
+			}
+			updated = metaOnly
+		} else {
+			currentClusterConfiguration.OwnerReferences = filtered
+			if err := c.Update(ctx, currentClusterConfiguration); err != nil {
+				return err
+			}
+			updated = currentClusterConfiguration
 		}
-		clusterops.RecordClusterConfiguration(c, patched)
-		latest = patched
+		clusterops.RecordClusterConfiguration(c, updated)
+		latest = updated
 		return nil
 	})
 
@@ -846,23 +854,29 @@ func cleanClusterConfigurationOwnerReferences(ctx context.Context, c client.Clie
 			deleted = true
 			return nil
 		}
-		// Minimal metadata-only MergeFrom patch with optimistic lock instead of full-object PUT.
-		before := &configv1beta1.ClusterConfiguration{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace:       currentClusterConfiguration.Namespace,
-				Name:            currentClusterConfiguration.Name,
-				ResourceVersion: currentClusterConfiguration.ResourceVersion,
-				OwnerReferences: slices.Clone(currentClusterConfiguration.OwnerReferences),
-			},
-		}
-		patched := before.DeepCopy()
-		patched.OwnerReferences = newOwners
-		if err := c.Patch(ctx, patched, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-			return err
+		// Uses c.Update (not Patch) to stay within the upstream ClusterRole verbs for
+		// clusterconfigurations. Omit Status on real apiservers where /status is a subresource.
+		var updated *configv1beta1.ClusterConfiguration
+		if clusterops.HasClusterConfigurationAPIReader(c) {
+			metaOnly := &configv1beta1.ClusterConfiguration{
+				TypeMeta:   currentClusterConfiguration.TypeMeta,
+				ObjectMeta: *currentClusterConfiguration.ObjectMeta.DeepCopy(),
+			}
+			metaOnly.OwnerReferences = newOwners
+			if err := c.Update(ctx, metaOnly); err != nil {
+				return err
+			}
+			updated = metaOnly
+		} else {
+			currentClusterConfiguration.OwnerReferences = newOwners
+			if err := c.Update(ctx, currentClusterConfiguration); err != nil {
+				return err
+			}
+			updated = currentClusterConfiguration
 		}
 		markClusterConfigurationRecentlyMutated(clusterConfiguration.Namespace, clusterConfiguration.Name)
-		clusterops.RecordClusterConfiguration(c, patched)
-		latest = patched
+		clusterops.RecordClusterConfiguration(c, updated)
+		latest = updated
 		return nil
 	})
 	return latest, deleted, err

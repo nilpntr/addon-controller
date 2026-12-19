@@ -20,7 +20,6 @@ import (
 	"context"
 	"hash/fnv"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -748,8 +747,8 @@ func UpdateClusterConfigurationReturningPrev(ctx context.Context, c client.Clien
 			}
 			if getErr != nil {
 				// Restore OwnerReference too when self-healing a missing section so deleting
-				// another owning profile cannot drop this ClusterConfiguration. Use a minimal
-				// metadata-only MergeFrom patch instead of full-object PUT.
+				// another owning profile cannot drop this ClusterConfiguration. Omit Status
+				// on real apiservers where /status is a subresource.
 				if profileRef.UID != "" {
 					hasOwner := false
 					for i := range clusterConfiguration.OwnerReferences {
@@ -759,25 +758,28 @@ func UpdateClusterConfigurationReturningPrev(ctx context.Context, c client.Clien
 						}
 					}
 					if !hasOwner {
-						before := &configv1beta1.ClusterConfiguration{
-							ObjectMeta: metav1.ObjectMeta{
-								Namespace:       clusterConfiguration.Namespace,
-								Name:            clusterConfiguration.Name,
-								ResourceVersion: clusterConfiguration.ResourceVersion,
-								OwnerReferences: slices.Clone(clusterConfiguration.OwnerReferences),
-							},
-						}
-						patched := before.DeepCopy()
-						patched.OwnerReferences = append(patched.OwnerReferences, metav1.OwnerReference{
+						newRef := metav1.OwnerReference{
 							APIVersion: configv1beta1.GroupVersion.String(),
 							Kind:       profileRef.Kind,
 							Name:       profileRef.Name,
 							UID:        profileRef.UID,
-						})
-						if updErr := c.Patch(ctx, patched, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); updErr != nil {
-							return updErr
 						}
-						clusterConfiguration = patched
+						if getCCAPIReaderFor(c) != nil {
+							metaOnly := &configv1beta1.ClusterConfiguration{
+								TypeMeta:   clusterConfiguration.TypeMeta,
+								ObjectMeta: *clusterConfiguration.ObjectMeta.DeepCopy(),
+							}
+							metaOnly.OwnerReferences = append(metaOnly.OwnerReferences, newRef)
+							if updErr := c.Update(ctx, metaOnly); updErr != nil {
+								return updErr
+							}
+							clusterConfiguration = metaOnly
+						} else {
+							clusterConfiguration.OwnerReferences = append(clusterConfiguration.OwnerReferences, newRef)
+							if updErr := c.Update(ctx, clusterConfiguration); updErr != nil {
+								return updErr
+							}
+						}
 						// Cache the persisted OwnerReference update BEFORE mutating Status in memory.
 						RecordClusterConfiguration(c, clusterConfiguration)
 					}
