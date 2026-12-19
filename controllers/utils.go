@@ -98,7 +98,8 @@ func InitScheme() (*runtime.Scheme, error) {
 	return s, nil
 }
 
-// getClusterConfiguration returns the ClusterConfiguration instance for a specific CAPI Cluster
+// getClusterConfiguration returns the ClusterConfiguration instance for a specific CAPI Cluster.
+// Callers must treat the returned object as read-only and DeepCopy before mutating it.
 func getClusterConfiguration(ctx context.Context, c client.Client,
 	clusterNamespace, clusterConfigurationName string) (*configv1beta1.ClusterConfiguration, error) {
 
@@ -108,7 +109,7 @@ func getClusterConfiguration(ctx context.Context, c client.Client,
 			Namespace: clusterNamespace,
 			Name:      clusterConfigurationName,
 		},
-		clusterConfiguration); err != nil {
+		clusterConfiguration, client.UnsafeDisableDeepCopy); err != nil {
 		return nil, err
 	}
 
@@ -237,7 +238,7 @@ func isNamespacedWithEntry(ctx context.Context, r *unstructured.Unstructured, cl
 		mapper = cacheEntry.Mapper
 	} else {
 		cacheMgr := clustercache.GetManager()
-		mapper, err = cacheMgr.GetMapper(ctx, getManagementClusterClient(), clusterNamespace,
+		mapper, err = cacheMgr.GetMapper(ctx, getKubeconfigSecretClient(), clusterNamespace,
 			clusterName, clusterType, logger)
 		if err != nil {
 			return false, err

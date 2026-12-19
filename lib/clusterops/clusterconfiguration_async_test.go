@@ -244,3 +244,86 @@ func TestScheduleClusterConfigurationProfileSectionCoalescingAndNonResurrection(
 			current.Status.ClusterProfileResources)
 	}
 }
+
+type shallowInformerClient struct {
+	client.Client
+	cached *configv1beta1.ClusterConfiguration
+}
+
+func (s *shallowInformerClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if cc, ok := obj.(*configv1beta1.ClusterConfiguration); ok && s.cached != nil &&
+		key.Namespace == s.cached.Namespace && key.Name == s.cached.Name {
+		// Emulate controller-runtime CacheReader with UnsafeDisableDeepCopy: shallow struct copy
+		// sharing slices/maps with s.cached.
+		*cc = *s.cached
+		return nil
+	}
+	return s.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestUnsafeDisableDeepCopyNoInPlaceMutationOnEqualRV(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := configv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add scheme: %v", err)
+	}
+
+	ccKey := types.NamespacedName{Namespace: "ns-shallow", Name: "capi--c1"}
+	initial := &configv1beta1.ClusterConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       ccKey.Namespace,
+			Name:            ccKey.Name,
+			ResourceVersion: "42",
+		},
+		Status: configv1beta1.ClusterConfigurationStatus{
+			ClusterProfileResources: []configv1beta1.ClusterProfileResource{
+				{
+					ClusterProfileName: "cp1",
+					Features: []configv1beta1.Feature{
+						{
+							FeatureID: libsveltosv1beta1.FeatureResources,
+							Resources: []configv1beta1.DeployedResource{
+								{Name: "cm-orig", Namespace: "default", Kind: "ConfigMap", Version: "v1"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	baseClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&configv1beta1.ClusterConfiguration{}).
+		WithObjects(initial.DeepCopy()).
+		Build()
+
+	cachedCopy := initial.DeepCopy()
+	sc := &shallowInformerClient{Client: baseClient, cached: cachedCopy}
+
+	// Pre-populate write-through cache at equal RV ("42") so resolveCachedClusterConfiguration
+	// hits the cachedRV == curRV branch.
+	RecordClusterConfiguration(sc, initial.DeepCopy())
+
+	profileRef := &corev1.ObjectReference{
+		Kind: configv1beta1.ClusterProfileKind,
+		Name: "cp1",
+		UID:  "uid-1",
+	}
+	newRes := []configv1beta1.DeployedResource{
+		{Name: "cm-updated", Namespace: "default", Kind: "ConfigMap", Version: "v1"},
+	}
+
+	_, _, err := UpdateClusterConfigurationReturningPrev(
+		context.Background(), sc, false, false, false,
+		ccKey.Namespace, "c1", libsveltosv1beta1.ClusterTypeCapi,
+		profileRef, libsveltosv1beta1.FeatureResources, newRes, nil,
+	)
+	if err != nil {
+		t.Fatalf("UpdateClusterConfigurationReturningPrev: %v", err)
+	}
+
+	// The informer's cachedCopy must remain untouched!
+	if got := cachedCopy.Status.ClusterProfileResources[0].Features[0].Resources[0].Name; got != "cm-orig" {
+		t.Fatalf("informer-cached ClusterConfiguration was mutated in place: got %q, want cm-orig", got)
+	}
+}

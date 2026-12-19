@@ -356,7 +356,7 @@ func cleanStaleKustomizeResourcesWithOpts(ctx context.Context, clusterSummary *c
 	if cleanRemote {
 		// Only resources previously deployed by ClusterSummary are removed here. Even if profile is created by serviceAccount
 		// use cluster-admin account to do the removal
-		remoteClient, err := clustercache.GetManager().GetKubernetesClient(ctx, getManagementClusterClient(),
+		remoteClient, err := getCachedRemoteClient(ctx,
 			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, "", "", clusterSummary.Spec.ClusterType,
 			logger)
 		if err != nil {
@@ -364,7 +364,7 @@ func cleanStaleKustomizeResourcesWithOpts(ctx context.Context, clusterSummary *c
 		}
 
 		cacheMgr := clustercache.GetManager()
-		remoteRestConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, getManagementClusterClient(), clusterSummary.Spec.ClusterNamespace,
+		remoteRestConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, getKubeconfigSecretClient(), clusterSummary.Spec.ClusterNamespace,
 			clusterSummary.Spec.ClusterName, "", "", clusterSummary.Spec.ClusterType, logger)
 		if err != nil {
 			return localUndeployed, nil, err

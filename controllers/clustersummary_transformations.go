@@ -137,7 +137,6 @@ func (r *ClusterSummaryReconciler) requeueClusterSummaryForReference(
 	logger.V(logs.LogVerbose).Info("reacting to configMap/secret change")
 
 	r.PolicyMux.Lock()
-	defer r.PolicyMux.Unlock()
 
 	// Following is needed as o.GetObjectKind().GroupVersionKind().Kind is not set
 	var key corev1.ObjectReference
@@ -169,16 +168,24 @@ func (r *ClusterSummaryReconciler) requeueClusterSummaryForReference(
 
 	logger = logger.WithValues("key", fmt.Sprintf("%s", key))
 
-	requests := make([]ctrl.Request, r.getReferenceMapForEntry(&key).Len())
-
 	consumers := r.getReferenceMapForEntry(&key).Items()
+	r.PolicyMux.Unlock()
+
+	requests := make([]ctrl.Request, 0, len(consumers))
+
 	for i := range consumers {
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("requeue consumer: %s", consumers[i]))
-		requests[i] = ctrl.Request{
+		requests = append(requests, ctrl.Request{
 			NamespacedName: client.ObjectKey{
 				Name:      consumers[i].Name,
 				Namespace: consumers[i].Namespace,
 			},
+		})
+	}
+
+	if _, isSecret := o.(*corev1.Secret); isSecret {
+		for _, cs := range r.wakeClusterSummariesInFailureBackoff(o.GetNamespace(), o.GetName()) {
+			requests = append(requests, ctrl.Request{NamespacedName: cs})
 		}
 	}
 

@@ -240,6 +240,7 @@ func updateClusterConfigurationProfileResources(ctx context.Context, c client.Cl
 					return nil
 				}
 			}
+			currentClusterConfiguration = currentClusterConfiguration.DeepCopy()
 			currentClusterConfiguration.Status.ClusterProfileResources = append(
 				currentClusterConfiguration.Status.ClusterProfileResources,
 				configv1beta1.ClusterProfileResource{
@@ -252,6 +253,7 @@ func updateClusterConfigurationProfileResources(ctx context.Context, c client.Cl
 					return nil
 				}
 			}
+			currentClusterConfiguration = currentClusterConfiguration.DeepCopy()
 			currentClusterConfiguration.Status.ProfileResources = append(
 				currentClusterConfiguration.Status.ProfileResources,
 				configv1beta1.ProfileResource{
@@ -446,11 +448,12 @@ func updateClusterConfigurationOwnerReferences(ctx context.Context, c client.Cli
 			}
 			updated = metaOnly
 		} else {
-			currentClusterConfiguration.OwnerReferences = filtered
-			if err := c.Update(ctx, currentClusterConfiguration); err != nil {
+			copied := currentClusterConfiguration.DeepCopy()
+			copied.OwnerReferences = filtered
+			if err := c.Update(ctx, copied); err != nil {
 				return err
 			}
-			updated = currentClusterConfiguration
+			updated = copied
 		}
 		clusterops.RecordClusterConfiguration(c, updated)
 		latest = updated
@@ -645,7 +648,7 @@ func updateClusterConfigurations(ctx context.Context, c client.Client, profileSc
 func cleanClusterConfigurations(ctx context.Context, c client.Client, profileScope *scope.ProfileScope) error {
 	clusterConfigurationList := &configv1beta1.ClusterConfigurationList{}
 
-	listOptions := []client.ListOption{}
+	listOptions := []client.ListOption{client.UnsafeDisableDeepCopy}
 	if profileScope.Profile.GetObjectKind().GroupVersionKind().Kind == configv1beta1.ProfileKind {
 		listOptions = append(listOptions,
 			client.InNamespace(profileScope.Profile.GetNamespace()))
@@ -868,11 +871,12 @@ func cleanClusterConfigurationOwnerReferences(ctx context.Context, c client.Clie
 			}
 			updated = metaOnly
 		} else {
-			currentClusterConfiguration.OwnerReferences = newOwners
-			if err := c.Update(ctx, currentClusterConfiguration); err != nil {
+			copied := currentClusterConfiguration.DeepCopy()
+			copied.OwnerReferences = newOwners
+			if err := c.Update(ctx, copied); err != nil {
 				return err
 			}
-			updated = currentClusterConfiguration
+			updated = copied
 		}
 		markClusterConfigurationRecentlyMutated(clusterConfiguration.Namespace, clusterConfiguration.Name)
 		clusterops.RecordClusterConfiguration(c, updated)
@@ -917,6 +921,7 @@ func cleanClusterProfileResources(ctx context.Context, c client.Client, profile 
 		if cpr.ClusterProfileName != profile.GetName() {
 			continue
 		}
+		currentClusterConfiguration = currentClusterConfiguration.DeepCopy()
 		// Order is not important. So move the element at index i with last one in order to avoid moving all elements.
 		length := len(currentClusterConfiguration.Status.ClusterProfileResources)
 		currentClusterConfiguration.Status.ClusterProfileResources[i] =
@@ -947,6 +952,7 @@ func cleanProfileResources(ctx context.Context, c client.Client, profile client.
 		if cpr.ProfileName != profile.GetName() {
 			continue
 		}
+		currentClusterConfiguration = currentClusterConfiguration.DeepCopy()
 		// Order is not important. So move the element at index i with last one in order to avoid moving all elements.
 		length := len(currentClusterConfiguration.Status.ProfileResources)
 		currentClusterConfiguration.Status.ProfileResources[i] =

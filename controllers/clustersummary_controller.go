@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math/big"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -173,9 +174,10 @@ type ClusterSummaryReconciler struct {
 }
 
 type deployerBackoffKey struct {
-	cs        types.NamespacedName
-	featureID string
-	cleanup   bool
+	cs          types.NamespacedName
+	clusterName string
+	featureID   string
+	cleanup     bool
 }
 
 var deployerFailBackoffBase = 500 * time.Millisecond
@@ -196,8 +198,11 @@ func deployerFailureBackoffDelay(consecutiveFailures int) time.Duration {
 }
 
 type writtenRVRecord struct {
-	rv        uint64
-	expiresAt time.Time
+	rv          uint64
+	uid         types.UID
+	generation  int64
+	provisioned bool
+	expiresAt   time.Time
 }
 
 const writtenRVTTL = 10 * time.Second
@@ -226,6 +231,63 @@ func (r *ClusterSummaryReconciler) clearDeployerFailureBackoffKey(bk deployerBac
 		delete(r.failBackoffTimers, bk)
 	}
 	r.failBackoffMu.Unlock()
+}
+
+// kubeconfigSecretClusterName extracts the target cluster name from standard CAPI
+// (<cluster>-kubeconfig) or Sveltos (<cluster>-sveltos-kubeconfig) kubeconfig Secret names.
+func kubeconfigSecretClusterName(secretName string) (clusterName string, isKubeconfig bool) {
+	if strings.HasSuffix(secretName, "-sveltos-kubeconfig") {
+		return strings.TrimSuffix(secretName, "-sveltos-kubeconfig"), true
+	}
+	if strings.HasSuffix(secretName, "-kubeconfig") {
+		return strings.TrimSuffix(secretName, "-kubeconfig"), true
+	}
+	return "", false
+}
+
+// wakeClusterSummariesInFailureBackoff cancels active failure backoff timers and
+// resets counts for ClusterSummaries in namespace whose target cluster matches a
+// rotated kubeconfig Secret (or any cluster in namespace for non-standard Sveltos
+// kubeconfig Secrets only when explicitly marked). Must NOT be called while holding PolicyMux.
+func (r *ClusterSummaryReconciler) wakeClusterSummariesInFailureBackoff(namespace, secretName string) []types.NamespacedName {
+	if namespace == "" {
+		return nil
+	}
+	clusterName, isKubeconfig := kubeconfigSecretClusterName(secretName)
+	if !isKubeconfig || clusterName == "" {
+		return nil
+	}
+	r.failBackoffMu.Lock()
+	if len(r.failBackoffCounts) == 0 && len(r.failBackoffTimers) == 0 {
+		r.failBackoffMu.Unlock()
+		return nil
+	}
+	seen := make(map[types.NamespacedName]struct{})
+	for k := range r.failBackoffCounts {
+		if k.cs.Namespace == namespace && k.clusterName == clusterName {
+			seen[k.cs] = struct{}{}
+			delete(r.failBackoffCounts, k)
+		}
+	}
+	for k, t := range r.failBackoffTimers {
+		if k.cs.Namespace == namespace && k.clusterName == clusterName {
+			seen[k.cs] = struct{}{}
+			t.Stop()
+			delete(r.failBackoffTimers, k)
+		}
+	}
+	r.failBackoffMu.Unlock()
+
+	if len(seen) == 0 {
+		return nil
+	}
+	keys := make([]types.NamespacedName, 0, len(seen))
+	for cs := range seen {
+		r.expireCooldown(cs)
+		r.expireDeletedInstance(cs)
+		keys = append(keys, cs)
+	}
+	return keys
 }
 
 func (r *ClusterSummaryReconciler) enqueueClusterSummaryImmediate(namespace, name string) bool {
@@ -266,13 +328,13 @@ func (r *ClusterSummaryReconciler) EnqueueClusterSummary(namespace, name string)
 // featureID, cleanup) so persistent errors (such as an expired cloud token awaiting
 // rotation) cannot spin at 100 retries/sec.
 func (r *ClusterSummaryReconciler) NotifyDeployerComplete(
-	clusterNamespace, _, applicant, featureID string,
+	clusterNamespace, clusterName, applicant, featureID string,
 	_ libsveltosv1beta1.ClusterType,
 	cleanup bool,
 	jobErr error,
 ) {
 	key := types.NamespacedName{Namespace: clusterNamespace, Name: applicant}
-	bk := deployerBackoffKey{cs: key, featureID: featureID, cleanup: cleanup}
+	bk := deployerBackoffKey{cs: key, clusterName: clusterName, featureID: featureID, cleanup: cleanup}
 	if jobErr == nil {
 		r.clearDeployerFailureBackoffKey(bk)
 		r.expireCooldown(key)
@@ -452,7 +514,7 @@ func (r *ClusterSummaryReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			}
 			reterr = err
 		} else {
-			r.recordWrittenRV(req.NamespacedName, clusterSummary.ResourceVersion)
+			r.recordWrittenRV(req.NamespacedName, clusterSummary)
 			r.requeueWaitingClusterSummaries(ctx, clusterSummary, wasProvisioned, logger)
 		}
 	}()
@@ -2195,21 +2257,51 @@ func (r *ClusterSummaryReconciler) shardConfigMapClient() client.Client {
 	return r.Client
 }
 
-func (r *ClusterSummaryReconciler) recordWrittenRV(key types.NamespacedName, rv string) {
-	parsed, err := strconv.ParseUint(rv, 10, 64)
+func (r *ClusterSummaryReconciler) recordWrittenRV(key types.NamespacedName, cs *configv1beta1.ClusterSummary) {
+	if cs == nil {
+		return
+	}
+	parsed, err := strconv.ParseUint(cs.ResourceVersion, 10, 64)
 	if err != nil || parsed == 0 {
 		return
 	}
 	now := time.Now()
+	provisioned := cs.DeletionTimestamp.IsZero() && isCluterSummaryProvisioned(cs)
 	r.rvMu.Lock()
 	if r.lastWrittenRV == nil {
 		r.lastWrittenRV = make(map[types.NamespacedName]writtenRVRecord)
 	}
 	cur := r.lastWrittenRV[key]
 	if parsed >= cur.rv || now.After(cur.expiresAt) {
-		r.lastWrittenRV[key] = writtenRVRecord{rv: parsed, expiresAt: now.Add(writtenRVTTL)}
+		r.lastWrittenRV[key] = writtenRVRecord{
+			rv:          parsed,
+			uid:         cs.UID,
+			generation:  cs.Generation,
+			provisioned: provisioned,
+			expiresAt:   now.Add(writtenRVTTL),
+		}
 	}
 	r.rvMu.Unlock()
+}
+
+func (r *ClusterSummaryReconciler) isRecentlyProvisioned(key types.NamespacedName, cs *configv1beta1.ClusterSummary) bool {
+	if cs == nil || !cs.DeletionTimestamp.IsZero() || cs.UID == "" {
+		return false
+	}
+	parsed, err := strconv.ParseUint(cs.ResourceVersion, 10, 64)
+	if err != nil || parsed == 0 {
+		return false
+	}
+	now := time.Now()
+	r.rvMu.Lock()
+	rec, ok := r.lastWrittenRV[key]
+	if ok && now.After(rec.expiresAt) {
+		delete(r.lastWrittenRV, key)
+		r.rvMu.Unlock()
+		return false
+	}
+	r.rvMu.Unlock()
+	return ok && rec.provisioned && rec.uid == cs.UID && rec.generation == cs.Generation && parsed < rec.rv
 }
 
 func (r *ClusterSummaryReconciler) isStaleRV(key types.NamespacedName, rv string) bool {
@@ -2345,12 +2437,15 @@ func (r *ClusterSummaryReconciler) areDependenciesDeployed(ctx context.Context, 
 		}
 
 		if !isCluterSummaryProvisioned(cs) {
+			csKey := types.NamespacedName{Namespace: cs.Namespace, Name: cs.Name}
+			if r.isRecentlyProvisioned(csKey, cs) {
+				continue
+			}
 			// Guard against informer-cache lag right after a prerequisite becomes Provisioned
 			// and immediately wakes its dependents via GenericEvents.
 			if managementClusterAPIReader != nil {
 				liveCS := &configv1beta1.ClusterSummary{}
-				if liveErr := managementClusterAPIReader.Get(ctx,
-					types.NamespacedName{Namespace: cs.Namespace, Name: cs.Name}, liveCS); liveErr == nil &&
+				if liveErr := managementClusterAPIReader.Get(ctx, csKey, liveCS); liveErr == nil &&
 					isCluterSummaryProvisioned(liveCS) {
 					continue
 				}
@@ -2398,6 +2493,7 @@ func (r *ClusterSummaryReconciler) areDependentsRemoved(ctx context.Context, clu
 	clusterSummary := clusterSummaryScope.ClusterSummary
 
 	listOptions := []client.ListOption{
+		client.UnsafeDisableDeepCopy,
 		client.InNamespace(clusterSummary.Spec.ClusterNamespace),
 		client.MatchingLabels{
 			configv1beta1.ClusterNameLabel: clusterSummary.Spec.ClusterName,
@@ -2508,6 +2604,7 @@ func (r *ClusterSummaryReconciler) requeueDependents(ctx context.Context,
 	// Also inspect cached ClusterSummaries on this cluster so dependents wake immediately
 	// even if dependencymanager has not indexed a newly created dependent yet or is disabled.
 	listOptions := []client.ListOption{
+		client.UnsafeDisableDeepCopy,
 		client.InNamespace(clusterSummary.Spec.ClusterNamespace),
 		client.MatchingLabels{
 			configv1beta1.ClusterNameLabel: clusterSummary.Spec.ClusterName,

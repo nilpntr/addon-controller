@@ -98,6 +98,36 @@ func liveReaderFor(c client.Client) client.Reader {
 	return c
 }
 
+type liveSecretClient struct {
+	client.Client
+	apiReader client.Reader
+}
+
+func (c liveSecretClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, isSecret := obj.(*corev1.Secret); isSecret && c.apiReader != nil {
+		return c.apiReader.Get(ctx, key, obj, opts...)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c liveSecretClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, isSecretList := list.(*corev1.SecretList); isSecretList && c.apiReader != nil {
+		return c.apiReader.List(ctx, list, opts...)
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+// getKubeconfigSecretClient returns a management-cluster client whose Secret Gets
+// bypass the informer cache via managementClusterAPIReader when configured, preventing
+// post-401 kubeconfig re-reads from picking up a stale rotated token.
+func getKubeconfigSecretClient() client.Client {
+	c := getManagementClusterClient()
+	if managementClusterAPIReader == nil || c == nil {
+		return c
+	}
+	return liveSecretClient{Client: c, apiReader: managementClusterAPIReader}
+}
+
 func SetDriftdetectionConfigMap(name string) {
 	driftdetectionConfigMap = name
 }

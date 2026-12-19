@@ -668,7 +668,7 @@ func (m *instance) rebuildChartVersions(ctx context.Context, c client.Client) er
 	defer m.chartMux.Unlock()
 
 	clusterConfigurations := &configv1beta1.ClusterConfigurationList{}
-	err := c.List(ctx, clusterConfigurations)
+	err := c.List(ctx, clusterConfigurations, client.UnsafeDisableDeepCopy)
 	if err != nil {
 		return err
 	}

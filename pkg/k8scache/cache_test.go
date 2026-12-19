@@ -17,6 +17,7 @@ limitations under the License.
 package k8scache_test
 
 import (
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -24,6 +25,8 @@ import (
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/flowcontrol"
 
@@ -260,5 +263,154 @@ func TestKnownNamespacesCache(t *testing.T) {
 	e.ForgetNamespace("default")
 	if e.IsNamespaceKnown("default") {
 		t.Fatal("expected namespace to be forgotten")
+	}
+}
+
+type wrapHookRT struct {
+	base  http.RoundTripper
+	on401 func()
+}
+
+func (w *wrapHookRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := w.base.RoundTrip(req)
+	if resp != nil && resp.StatusCode == http.StatusUnauthorized && w.on401 != nil {
+		w.on401()
+	}
+	return resp, err
+}
+
+func TestShardedHTTP2TokenRotationAndAuthEviction(t *testing.T) {
+	var activeToken atomic.Value
+	activeToken.Store("fresh-token")
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+activeToken.Load().(string) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	c := k8scache.NewCache()
+	t.Cleanup(c.Clear)
+
+	var upstream401Count atomic.Int32
+	wrapWithUpstream := func(rt http.RoundTripper) http.RoundTripper {
+		return &wrapHookRT{
+			base:  rt,
+			on401: func() { upstream401Count.Add(1) },
+		}
+	}
+
+	cfg1 := &rest.Config{
+		Host:            srv.URL,
+		BearerToken:     "expired-token",
+		TLSClientConfig: rest.TLSClientConfig{CAData: caPEM},
+		WrapTransport:   wrapWithUpstream,
+	}
+	e1, err := c.Get(cfg1)
+	if err != nil {
+		t.Fatalf("Get cfg1: %v", err)
+	}
+
+	resp, err := e1.HTTPClient.Get(srv.URL + "/api/v1/configmaps")
+	if err != nil {
+		t.Fatalf("GET with expired token: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", resp.StatusCode)
+	}
+	if upstream401Count.Load() != 1 {
+		t.Fatalf("expected upstream WrapTransport 401 hook to fire once, got %d", upstream401Count.Load())
+	}
+	if c.Len() != 0 {
+		t.Fatalf("expected k8scache entry to self-evict on 401, got Len=%d", c.Len())
+	}
+
+	cfg2 := &rest.Config{
+		Host:            srv.URL,
+		BearerToken:     "fresh-token",
+		TLSClientConfig: rest.TLSClientConfig{CAData: caPEM},
+		WrapTransport:   wrapWithUpstream,
+	}
+	e2, err := c.Get(cfg2)
+	if err != nil {
+		t.Fatalf("Get cfg2: %v", err)
+	}
+	if e1.Identity == e2.Identity {
+		t.Fatal("expected different Entry.Identity after bearer token rotation")
+	}
+	if e1.ClusterKey != e2.ClusterKey {
+		t.Fatal("expected stable Entry.ClusterKey across bearer token rotation on the same cluster")
+	}
+
+	// Send requests across all HTTP/2 shards and verify every shard sends the rotated token.
+	for i := range 8 {
+		r2, reqErr := e2.HTTPClient.Get(srv.URL + "/api/v1/configmaps")
+		if reqErr != nil {
+			t.Fatalf("shard request %d failed: %v", i, reqErr)
+		}
+		r2.Body.Close()
+		if r2.StatusCode != http.StatusOK {
+			t.Fatalf("shard request %d got status %d, want 200", i, r2.StatusCode)
+		}
+	}
+}
+
+func TestControllerClientDiscoversNewlyAddedCRD(t *testing.T) {
+	var crdInstalled atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api":
+			_, _ = w.Write([]byte(`{"kind":"APIVersions","versions":["v1"]}`))
+		case "/api/v1":
+			_, _ = w.Write([]byte(`{"kind":"APIResourceList","groupVersion":"v1","resources":[{"name":"configmaps","namespaced":true,"kind":"ConfigMap","verbs":["get","list"]}]}`))
+		case "/apis":
+			if !crdInstalled.Load() {
+				_, _ = w.Write([]byte(`{"kind":"APIGroupList","apiVersion":"v1","groups":[]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"kind":"APIGroupList","apiVersion":"v1","groups":[{"name":"lib.projectsveltos.io","versions":[{"groupVersion":"lib.projectsveltos.io/v1beta1","version":"v1beta1"}],"preferredVersion":{"groupVersion":"lib.projectsveltos.io/v1beta1","version":"v1beta1"}}]}`))
+		case "/apis/lib.projectsveltos.io/v1beta1":
+			_, _ = w.Write([]byte(`{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"lib.projectsveltos.io/v1beta1","resources":[{"name":"resourcesummaries","namespaced":true,"kind":"ResourceSummary","verbs":["get","list","create","update"]}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := k8scache.NewCache()
+	t.Cleanup(c.Clear)
+	e, err := c.Get(&rest.Config{Host: srv.URL, BearerToken: "crd-discovery-tok"})
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+
+	ctrlClient, err := e.GetControllerClient(runtime.NewScheme())
+	if err != nil {
+		t.Fatalf("GetControllerClient: %v", err)
+	}
+
+	// Warm discovery before the CRD exists.
+	if _, err := ctrlClient.RESTMapper().RESTMapping(schema.GroupKind{Group: "", Kind: "ConfigMap"}, "v1"); err != nil {
+		t.Fatalf("initial ConfigMap mapping failed: %v", err)
+	}
+
+	// Install the CRD dynamically; GetControllerClient's RESTMapper must refresh discovery on NoMatch.
+	crdInstalled.Store(true)
+	mapping, err := ctrlClient.RESTMapper().RESTMapping(
+		schema.GroupKind{Group: "lib.projectsveltos.io", Kind: "ResourceSummary"}, "v1beta1")
+	if err != nil {
+		t.Fatalf("expected newly installed ResourceSummary CRD to be discovered, got: %v", err)
+	}
+	if mapping.Resource.Resource != "resourcesummaries" {
+		t.Fatalf("unexpected resource mapping: %+v", mapping.Resource)
 	}
 }

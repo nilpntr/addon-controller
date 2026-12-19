@@ -527,7 +527,7 @@ func TestDeployUnstructuredOptimisticSSAFastPath(t *testing.T) {
 }
 
 func TestDecodeHelmReleaseSecretAndDriftCache(t *testing.T) {
-	payloadJSON := `{"name":"demo","version":3,"namespace":"default","info":{"status":"deployed"},"manifest":"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm1\n"}`
+	payloadJSON := `{"name":"demo","version":3,"namespace":"default","info":{"status":"deployed"},"config":{"replicas":3,"nested":{"b":"user"}},"chart":{"metadata":{"name":"demo-chart","version":"1.2.3","appVersion":"4.5.6","icon":"https://example.com/icon.png"},"values":{"replicas":1,"nested":{"a":"chart"}},"templates":[{"name":"templates/cm.yaml","data":"Ymln"}]},"manifest":"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm1\n"}`
 
 	// 1. Gzipped + base64 (standard Helm v3/v4 storage format).
 	var gzBuf bytes.Buffer
@@ -541,7 +541,7 @@ func TestDecodeHelmReleaseSecretAndDriftCache(t *testing.T) {
 	gzSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   "sh.helm.release.v1.demo.v3",
-			Labels: map[string]string{"owner": "helm", "name": "demo", "version": "3"},
+			Labels: map[string]string{"owner": "helm", "name": "demo", "version": "3", "app": "demo-user"},
 		},
 		Data: map[string][]byte{
 			"release": []byte(base64.StdEncoding.EncodeToString(gzBuf.Bytes())),
@@ -551,8 +551,34 @@ func TestDecodeHelmReleaseSecretAndDriftCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode gzipped secret: %v", err)
 	}
-	if rel.Name != "demo" || rel.Version != 3 || rel.Labels["owner"] != "helm" {
+	if rel.Name != "demo" || rel.Version != 3 || rel.Labels["app"] != "demo-user" {
 		t.Fatalf("unexpected decoded gzip release: %+v", rel)
+	}
+	if _, hasSys := rel.Labels["owner"]; hasSys {
+		t.Fatalf("expected Helm system label 'owner' to be stripped, got %+v", rel.Labels)
+	}
+
+	// 1b. Streaming summary decoder must match releaseToReleaseInfo identically while skipping Manifest/Templates/Files.
+	wantInfo := releaseToReleaseInfo(rel)
+	gotInfo, gotName, gotVer, sumErr := decodeHelmReleaseSummary(gzSecret)
+	if sumErr != nil {
+		t.Fatalf("decodeHelmReleaseSummary(gz): %v", sumErr)
+	}
+	if gotName != "demo" || gotVer != 3 ||
+		gotInfo.ReleaseName != wantInfo.ReleaseName ||
+		gotInfo.ReleaseNamespace != wantInfo.ReleaseNamespace ||
+		gotInfo.Revision != wantInfo.Revision ||
+		gotInfo.Status != wantInfo.Status ||
+		gotInfo.Chart != wantInfo.Chart ||
+		gotInfo.ChartVersion != wantInfo.ChartVersion ||
+		gotInfo.AppVersion != wantInfo.AppVersion ||
+		gotInfo.Icon != wantInfo.Icon ||
+		gotInfo.FullValues["replicas"] != wantInfo.FullValues["replicas"] ||
+		gotInfo.ReleaseLabels["app"] != "demo-user" {
+		t.Fatalf("summary mismatch: got=%+v want=%+v", gotInfo, wantInfo)
+	}
+	if _, hasSys := gotInfo.ReleaseLabels["owner"]; hasSys {
+		t.Fatalf("expected summary to strip Helm system label 'owner', got %+v", gotInfo.ReleaseLabels)
 	}
 
 	// 2. Uncompressed base64 (legacy Helm storage format).
@@ -565,6 +591,9 @@ func TestDecodeHelmReleaseSecretAndDriftCache(t *testing.T) {
 	if err != nil || rel2.Version != 3 {
 		t.Fatalf("decode uncompressed secret failed: rel=%+v err=%v", rel2, err)
 	}
+	if sumPlain, _, plainVer, pErr := decodeHelmReleaseSummary(plainSecret); pErr != nil || plainVer != 3 || sumPlain.Chart != "demo-chart" {
+		t.Fatalf("decodeHelmReleaseSummary(plain) failed: info=%+v ver=%d err=%v", sumPlain, plainVer, pErr)
+	}
 
 	// 3. Corrupt payload or missing info section must return an error so callers fall back cleanly.
 	if _, err := decodeHelmReleaseSecret(&corev1.Secret{Data: map[string][]byte{"release": []byte("!!!not-b64!!!")}}); err == nil {
@@ -575,6 +604,18 @@ func TestDecodeHelmReleaseSecretAndDriftCache(t *testing.T) {
 	}
 	if _, err := decodeHelmReleaseSecret(noInfoSecret); err == nil {
 		t.Fatalf("expected error on release secret missing info section")
+	}
+	if _, _, _, err := decodeHelmReleaseSummary(noInfoSecret); err == nil {
+		t.Fatalf("expected summary error on release secret missing info section")
+	}
+	trailingSecret := &corev1.Secret{
+		Data: map[string][]byte{"release": []byte(base64.StdEncoding.EncodeToString([]byte(payloadJSON + `{"extra":1}`)))},
+	}
+	if _, err := decodeHelmReleaseSecret(trailingSecret); err == nil {
+		t.Fatalf("expected error on trailing JSON value in release payload")
+	}
+	if _, _, _, err := decodeHelmReleaseSummary(trailingSecret); err == nil {
+		t.Fatalf("expected summary error on trailing JSON value in release payload")
 	}
 
 	// 3b. Oversized gzip payload must fail closed with errHelmReleaseTooLarge.
@@ -594,6 +635,28 @@ func TestDecodeHelmReleaseSecretAndDriftCache(t *testing.T) {
 	}
 	if _, err := decodeHelmReleaseSecret(bombSecret); err != errHelmReleaseTooLarge {
 		t.Fatalf("expected errHelmReleaseTooLarge for >32MiB gzip payload, got: %v", err)
+	}
+	if _, _, _, err := decodeHelmReleaseSummary(bombSecret); err != errHelmReleaseTooLarge {
+		t.Fatalf("expected summary errHelmReleaseTooLarge for >32MiB gzip payload, got: %v", err)
+	}
+
+	// 3c. Oversized valid-JSON gzip payload must also fail closed with errHelmReleaseTooLarge.
+	var jsonBombBuf bytes.Buffer
+	jbw := gzip.NewWriter(&jsonBombBuf)
+	_, _ = jbw.Write([]byte(`{"name":"demo","version":3,"info":{"status":"deployed"},"manifest":"`))
+	as := bytes.Repeat([]byte("a"), 1<<20)
+	for i := 0; i < 33; i++ {
+		_, _ = jbw.Write(as)
+	}
+	_, _ = jbw.Write([]byte(`"}`))
+	if err := jbw.Close(); err != nil {
+		t.Fatalf("json bomb close: %v", err)
+	}
+	jsonBombSecret := &corev1.Secret{
+		Data: map[string][]byte{"release": []byte(base64.StdEncoding.EncodeToString(jsonBombBuf.Bytes()))},
+	}
+	if _, _, _, err := decodeHelmReleaseSummary(jsonBombSecret); err != errHelmReleaseTooLarge {
+		t.Fatalf("expected summary errHelmReleaseTooLarge for >32MiB valid-JSON gzip payload, got: %v", err)
 	}
 
 	// 4. Drift resources LRU cache isolation & superseded-RV eviction.

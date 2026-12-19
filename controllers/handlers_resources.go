@@ -358,7 +358,7 @@ func cleanStaleResourcesWithOpts(ctx context.Context, clusterSummary *configv1be
 	if cleanRemote {
 		// Only resources previously deployed by ClusterSummary are removed here. Even if profile is created by serviceAccount
 		// use cluster-admin account to do the removal
-		remoteClient, err := clustercache.GetManager().GetKubernetesClient(ctx, getManagementClusterClient(),
+		remoteClient, err := getCachedRemoteClient(ctx,
 			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, "", "", clusterSummary.Spec.ClusterType,
 			logger)
 		if err != nil {
@@ -366,7 +366,7 @@ func cleanStaleResourcesWithOpts(ctx context.Context, clusterSummary *configv1be
 		}
 
 		cacheMgr := clustercache.GetManager()
-		remoteRestConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, getManagementClusterClient(), clusterSummary.Spec.ClusterNamespace,
+		remoteRestConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, getKubeconfigSecretClient(), clusterSummary.Spec.ClusterNamespace,
 			clusterSummary.Spec.ClusterName, "", "", clusterSummary.Spec.ClusterType, logger)
 		if err != nil {
 			return localUndeployed, nil, err
@@ -593,13 +593,13 @@ func pushModeUndeployResources(ctx context.Context, c client.Client, clusterSumm
 	// Only resources previously deployed by ClusterSummary are removed here. Even if profile is created by serviceAccount
 	// use cluster-admin account to do the removal
 	cacheMgr := clustercache.GetManager()
-	remoteRestConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, getManagementClusterClient(), clusterNamespace, clusterName,
+	remoteRestConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, getKubeconfigSecretClient(), clusterNamespace, clusterName,
 		"", "", clusterSummary.Spec.ClusterType, logger)
 	if err != nil {
 		return err
 	}
 
-	remoteClient, err := clustercache.GetManager().GetKubernetesClient(ctx, getManagementClusterClient(), clusterNamespace, clusterName,
+	remoteClient, err := getCachedRemoteClient(ctx, clusterNamespace, clusterName,
 		"", "", clusterSummary.Spec.ClusterType, logger)
 	if err != nil {
 		return err

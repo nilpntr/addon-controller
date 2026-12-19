@@ -1426,15 +1426,35 @@ func getClusterSummaryToDeploy(ctx context.Context, clusterNamespace, clusterSum
 	return clusterSummary, nil
 }
 
+// getCachedRemoteClient returns a controller-runtime client backed by k8scache's
+// shared HTTP/2 transport pool and cached RESTMapper, falling back to clustercache
+// when k8scache cannot build an entry.
+func getCachedRemoteClient(ctx context.Context, clusterNamespace, clusterName, adminNamespace, adminName string,
+	clusterType libsveltosv1beta1.ClusterType, logger logr.Logger) (client.Client, error) {
+
+	mgmtClient := getKubeconfigSecretClient()
+	cacheMgr := clustercache.GetManager()
+	remoteRestConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, mgmtClient,
+		clusterNamespace, clusterName, adminNamespace, adminName, clusterType, logger)
+	if err != nil || remoteRestConfig == nil {
+		return nil, err
+	}
+	if entry, cacheErr := k8scache.Default().Get(remoteRestConfig); cacheErr == nil {
+		if c, clientErr := entry.GetControllerClient(getManagementClusterClient().Scheme()); clientErr == nil {
+			return c, nil
+		}
+	}
+	return cacheMgr.GetKubernetesClient(ctx, mgmtClient,
+		clusterNamespace, clusterName, adminNamespace, adminName, clusterType, logger)
+}
+
 // getClusterClient returns the client to access the CAPI/Sveltos Cluster, with the permissions
 // of the tenant admin if the ClusterSummary was created by one.
 func getClusterClient(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
 	logger logr.Logger) (client.Client, error) {
 
 	adminNamespace, adminName := getClusterSummaryAdmin(clusterSummary)
-	// Kubeconfig Secret read: must bypass any Secret-cache scoping, so use the
-	// direct client rather than the one used to get the ClusterSummary.
-	return clustercache.GetManager().GetKubernetesClient(ctx, getManagementClusterClient(), clusterSummary.Spec.ClusterNamespace,
+	return getCachedRemoteClient(ctx, clusterSummary.Spec.ClusterNamespace,
 		clusterSummary.Spec.ClusterName, adminNamespace, adminName, clusterSummary.Spec.ClusterType, logger)
 }
 
@@ -2117,7 +2137,7 @@ func getPrevDeployedResources(ctx context.Context, c client.Reader,
 	if err := c.Get(ctx, types.NamespacedName{
 		Namespace: clusterSummary.Spec.ClusterNamespace,
 		Name:      ccName,
-	}, cc); err != nil {
+	}, cc, client.UnsafeDisableDeepCopy); err != nil {
 		return nil, nil, false
 	}
 
@@ -2799,10 +2819,10 @@ func getRestConfig(ctx context.Context, clusterSummary *configv1beta1.ClusterSum
 	}
 
 	logger.V(logs.LogDebug).Info("get remote restConfig")
-	// Kubeconfig Secret read: must bypass any Secret-cache scoping, so use the
-	// direct client rather than c.
+	// Kubeconfig Secret read: bypass the informer cache on clustercache miss so
+	// post-401 re-reads always see freshly rotated tokens.
 	cacheMgr := clustercache.GetManager()
-	remoteRestConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, getManagementClusterClient(), clusterNamespace, clusterName,
+	remoteRestConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, getKubeconfigSecretClient(), clusterNamespace, clusterName,
 		adminNamespace, adminName, clusterSummary.Spec.ClusterType, logger)
 	if err != nil {
 		return nil, logger, err
@@ -3371,8 +3391,7 @@ func getReloaderClient(ctx context.Context, clusterNamespace, clusterName string
 	// ResourceSummary is a Sveltos resource created in managed clusters.
 	// Sveltos resources are always created using cluster-admin so that admin does not need to be
 	// given such permissions.
-	return clustercache.GetManager().GetKubernetesClient(ctx, getManagementClusterClient(),
-		clusterNamespace, clusterName, "", "", clusterType, logger)
+	return getCachedRemoteClient(ctx, clusterNamespace, clusterName, "", "", clusterType, logger)
 }
 
 func prepareBundleSettersWithResourceInfo(referenceKind, referenceNamespace, referenceName string,
@@ -3488,7 +3507,7 @@ func validatePreDeployChecks(ctx context.Context, c client.Client, clusterSummar
 	// direct client rather than c.
 	cacheMgr := clustercache.GetManager()
 
-	remoteRestConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, getManagementClusterClient(), clusterNamespace, clusterName,
+	remoteRestConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, getKubeconfigSecretClient(), clusterNamespace, clusterName,
 		adminNamespace, adminName, clusterType, logger)
 	if err != nil {
 		return err

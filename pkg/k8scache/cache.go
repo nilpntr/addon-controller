@@ -101,6 +101,7 @@ type AppliedObjectState struct {
 // Entry holds reusable Kubernetes clients and cached discovery state for one rest.Config identity.
 type Entry struct {
 	Identity        [32]byte
+	ClusterKey      [32]byte
 	Config          *rest.Config
 	HTTPClient      *http.Client
 	Dynamic         dynamic.Interface
@@ -292,7 +293,9 @@ func (e *Entry) clearMappingCache() {
 }
 
 // resettableEntryMapper wraps Entry.Mapper so external callers (such as Helm's CRD
-// installer or controller-runtime clients) calling Reset() also clear Entry.mappings.
+// installer or controller-runtime clients) calling Reset() also clear Entry.mappings,
+// and NoMatch errors automatically refresh cached discovery so newly installed CRDs
+// (e.g. ResourceSummary) are discovered without evicting the Entry.
 type resettableEntryMapper struct {
 	*restmapper.DeferredDiscoveryRESTMapper
 	entry *Entry
@@ -306,6 +309,31 @@ func (m *resettableEntryMapper) Reset() {
 func (m *resettableEntryMapper) ResetWithContext(ctx context.Context) {
 	m.entry.clearMappingCache()
 	m.DeferredDiscoveryRESTMapper.ResetWithContext(ctx)
+}
+
+func (m *resettableEntryMapper) RESTMapping(gk schema.GroupKind, versions ...string) (*meta.RESTMapping, error) {
+	if len(versions) == 1 {
+		return m.entry.RESTMapping(schema.GroupVersionKind{
+			Group:   gk.Group,
+			Version: versions[0],
+			Kind:    gk.Kind,
+		}, true)
+	}
+	mapping, err := m.DeferredDiscoveryRESTMapper.RESTMapping(gk, versions...)
+	if err != nil && meta.IsNoMatchError(err) {
+		m.entry.ResetDiscovery()
+		mapping, err = m.DeferredDiscoveryRESTMapper.RESTMapping(gk, versions...)
+	}
+	return mapping, err
+}
+
+func (m *resettableEntryMapper) RESTMappings(gk schema.GroupKind, versions ...string) ([]*meta.RESTMapping, error) {
+	mappings, err := m.DeferredDiscoveryRESTMapper.RESTMappings(gk, versions...)
+	if err != nil && meta.IsNoMatchError(err) {
+		m.entry.ResetDiscovery()
+		mappings, err = m.DeferredDiscoveryRESTMapper.RESTMappings(gk, versions...)
+	}
+	return mappings, err
 }
 
 // ResettableMapper returns a meta.ResettableRESTMapper whose Reset also clears the
@@ -604,6 +632,41 @@ func isCacheable(cfg *rest.Config) bool {
 		cfg.AuthConfigPersister == nil
 }
 
+// ClusterEndpointKey computes a digest identifying the target Kubernetes API server
+// endpoint (Host + TLS server identity), independent of short-lived bearer tokens or
+// credentials. Only use this for post-auth resource caches keyed additionally by live
+// server-confirmed object UID and ResourceVersion obtained with the caller's Entry.
+func ClusterEndpointKey(cfg *rest.Config) [32]byte {
+	if cfg == nil {
+		return [32]byte{}
+	}
+	h := sha256.New()
+	var lenBuf [8]byte
+	writeStr := func(s string) {
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
+		h.Write(lenBuf[:])
+		h.Write([]byte(s))
+	}
+	writeBytes := func(b []byte) {
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(b)))
+		h.Write(lenBuf[:])
+		h.Write(b)
+	}
+	writeStr(cfg.Host)
+	writeStr(cfg.APIPath)
+	writeStr(cfg.ServerName)
+	if cfg.Insecure {
+		h.Write([]byte{1})
+	} else {
+		h.Write([]byte{0})
+	}
+	writeStr(cfg.CAFile)
+	writeBytes(cfg.CAData)
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum
+}
+
 // ConfigKey computes a length-prefixed, collision-resistant identity digest for all
 // security-relevant and connection-relevant fields of a rest.Config.
 func ConfigKey(cfg *rest.Config) [32]byte {
@@ -842,8 +905,8 @@ func (c *Cache) Invalidate(cfg *rest.Config) {
 
 // invalidateEntry removes key only if its currently cached entry matches target,
 // preventing a delayed 401 on an old entry from evicting a newer replacement entry.
-// Only closes idle connections when the entry owns its private sharded transports
-// (never closing client-go's globally shared TLS transport on 401).
+// Shared TLS transport pools are left untouched so one tenant's 401 does not disrupt
+// idle HTTP/2 sockets of healthy peers on the same cluster.
 func (c *Cache) invalidateEntry(key [32]byte, target *Entry) {
 	var removed *Entry
 	c.mu.Lock()
@@ -1197,6 +1260,7 @@ func buildEntry(src *rest.Config, onUnauthorized func(), allowSharding bool) (*E
 
 	return &Entry{
 		Identity:        identity,
+		ClusterKey:      ClusterEndpointKey(cfg),
 		Config:          cfg,
 		HTTPClient:      httpClient,
 		Dynamic:         dynClient,

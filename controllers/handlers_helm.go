@@ -183,9 +183,9 @@ func deployHelmCharts(ctx context.Context, c client.Client,
 	var kubeconfig string
 	if !isPullMode {
 		adminNamespace, adminName := getClusterSummaryAdmin(clusterSummary)
-		// Kubeconfig Secret read: must bypass any Secret-cache scoping, so use the
-		// direct client rather than c.
-		remoteRestConfig, restErr := clustercache.GetManager().GetKubernetesRestConfig(ctx, getManagementClusterClient(),
+		// Kubeconfig Secret read: bypass the informer cache on clustercache miss so
+		// post-401 re-reads always see freshly rotated tokens.
+		remoteRestConfig, restErr := clustercache.GetManager().GetKubernetesRestConfig(ctx, getKubeconfigSecretClient(),
 			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 			adminNamespace, adminName, clusterSummary.Spec.ClusterType, logger)
 		if restErr != nil {
@@ -305,7 +305,7 @@ func postProcessDeployedHelmCharts(ctx context.Context, clusterSummary *configv1
 	// Kubeconfig Secret read: must bypass any Secret-cache scoping, so use the
 	// direct client rather than c.
 	cacheMgr := clustercache.GetManager()
-	remoteRestConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, getManagementClusterClient(), clusterNamespace, clusterName,
+	remoteRestConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, getKubeconfigSecretClient(), clusterNamespace, clusterName,
 		adminNamespace, adminName, clusterSummary.Spec.ClusterType, logger)
 	if err != nil {
 		return err
@@ -406,7 +406,7 @@ func undeployHelmCharts(ctx context.Context, c client.Client,
 	if !skipRemote {
 		// Kubeconfig Secret read: must bypass any Secret-cache scoping, so use the
 		// direct client rather than c.
-		remoteRestConfig, restErr := clustercache.GetManager().GetKubernetesRestConfig(ctx, getManagementClusterClient(),
+		remoteRestConfig, restErr := clustercache.GetManager().GetKubernetesRestConfig(ctx, getKubeconfigSecretClient(),
 			clusterNamespace, clusterName, adminNamespace, adminName, clusterSummary.Spec.ClusterType, logger)
 		if restErr != nil {
 			return restErr
@@ -3535,47 +3535,182 @@ var errHelmReleaseTooLarge = errors.New("helm release payload exceeds maximum de
 // helmMagicGzip matches Helm's storage/driver/util.go gzip header check.
 var helmMagicGzip = []byte{0x1f, 0x8b, 0x08}
 
-// decodeHelmReleaseSecret decodes a single Helm v4 Secret storage object into a
-// *releasev1.Release identically to helm.sh/helm/v4/pkg/storage/driver/util.go:decodeRelease,
-// bounded against gzip bombs, allowing cold misses and drift collection to fetch and decode
-// only the latest revision instead of downloading and decoding every historical revision.
-func decodeHelmReleaseSecret(secret *corev1.Secret) (*releasev1.Release, error) {
+type boundedByteReader struct {
+	r         io.Reader
+	remaining int64
+	exceeded  bool
+}
+
+func (b *boundedByteReader) Read(p []byte) (int, error) {
+	if b.remaining <= 0 {
+		var probe [1]byte
+		for range 100 {
+			n, err := b.r.Read(probe[:])
+			if n > 0 {
+				b.exceeded = true
+				return 0, errHelmReleaseTooLarge
+			}
+			if err != nil {
+				return 0, err
+			}
+		}
+		return 0, io.ErrNoProgress
+	}
+	if int64(len(p)) > b.remaining {
+		p = p[:b.remaining]
+	}
+	n, err := b.r.Read(p)
+	b.remaining -= int64(n)
+	return n, err
+}
+
+func filterHelmSystemLabels(lbs map[string]string) map[string]string {
+	out := make(map[string]string, len(lbs))
+	for k, v := range lbs {
+		switch k {
+		case "name", "owner", "status", "version", "createdAt", "modifiedAt":
+			continue
+		default:
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func decodeHelmReleasePayload(secret *corev1.Secret, dst any) error {
 	if secret == nil {
-		return nil, errors.New("nil helm release secret")
+		return errors.New("nil helm release secret")
 	}
 	raw, ok := secret.Data["release"]
 	if !ok || len(raw) == 0 {
-		return nil, errors.New("missing release data in secret")
+		return errors.New("missing release data in secret")
 	}
-	b, err := base64.StdEncoding.DecodeString(string(raw))
-	if err != nil {
-		return nil, err
+	b64Reader := base64.NewDecoder(base64.StdEncoding, bytes.NewReader(raw))
+	var magic [3]byte
+	n, readErr := io.ReadFull(b64Reader, magic[:])
+	if readErr != nil && !errors.Is(readErr, io.ErrUnexpectedEOF) && !errors.Is(readErr, io.EOF) {
+		return readErr
 	}
-	if len(b) > 3 && bytes.Equal(b[0:3], helmMagicGzip) {
-		r, gzErr := gzip.NewReader(bytes.NewReader(b))
+	stream := io.MultiReader(bytes.NewReader(magic[:n]), b64Reader)
+	jsonSrc := stream
+	if n == 3 && bytes.Equal(magic[:], helmMagicGzip) {
+		gzr, gzErr := gzip.NewReader(stream)
 		if gzErr != nil {
-			return nil, gzErr
+			return gzErr
 		}
-		defer r.Close()
-		b, err = io.ReadAll(io.LimitReader(r, maxHelmReleaseBytes+1))
-		if err != nil {
-			return nil, err
-		}
-		if len(b) > maxHelmReleaseBytes {
-			return nil, errHelmReleaseTooLarge
-		}
-	} else if len(b) > maxHelmReleaseBytes {
-		return nil, errHelmReleaseTooLarge
+		defer gzr.Close()
+		jsonSrc = gzr
 	}
+	bounded := &boundedByteReader{r: jsonSrc, remaining: maxHelmReleaseBytes}
+	dec := json.NewDecoder(bounded)
+	decErr := dec.Decode(dst)
+	if decErr != nil {
+		if bounded.exceeded || errors.Is(decErr, errHelmReleaseTooLarge) {
+			return errHelmReleaseTooLarge
+		}
+		// Probe remaining decompressed size before returning a syntax error so a gzip
+		// bomb with invalid leading bytes cannot trigger fallback to Helm's unbounded decoder.
+		if _, drainErr := io.Copy(io.Discard, bounded); bounded.exceeded || errors.Is(drainErr, errHelmReleaseTooLarge) {
+			return errHelmReleaseTooLarge
+		}
+		return decErr
+	}
+	// Reject trailing non-whitespace JSON tokens (matching json.Unmarshal) while still
+	// draining bounded so oversized trailing payloads fail closed with errHelmReleaseTooLarge.
+	var trailingErr error
+	if _, tokErr := dec.Token(); !errors.Is(tokErr, io.EOF) {
+		if bounded.exceeded || errors.Is(tokErr, errHelmReleaseTooLarge) {
+			return errHelmReleaseTooLarge
+		}
+		if tokErr != nil {
+			trailingErr = tokErr
+		} else {
+			trailingErr = errors.New("unexpected trailing data in helm release payload")
+		}
+	}
+	if _, err := io.Copy(io.Discard, bounded); err != nil {
+		if bounded.exceeded || errors.Is(err, errHelmReleaseTooLarge) {
+			return errHelmReleaseTooLarge
+		}
+		return err
+	}
+	if trailingErr != nil {
+		return trailingErr
+	}
+	return nil
+}
+
+// decodeHelmReleaseSecret decodes a single Helm v4 Secret storage object into a
+// *releasev1.Release identically to helm.sh/helm/v4/pkg/storage/driver/util.go:decodeRelease,
+// streaming base64/gzip directly into json.NewDecoder (avoiding separate base64 and
+// io.ReadAll full-payload copies) and bounded against gzip bombs.
+func decodeHelmReleaseSecret(secret *corev1.Secret) (*releasev1.Release, error) {
 	var rls releasev1.Release
-	if err := json.Unmarshal(b, &rls); err != nil {
+	if err := decodeHelmReleasePayload(secret, &rls); err != nil {
 		return nil, err
 	}
 	if rls.Info == nil {
 		return nil, errors.New("helm release secret missing info section")
 	}
-	rls.Labels = secret.Labels
+	rls.Labels = filterHelmSystemLabels(secret.Labels)
 	return &rls, nil
+}
+
+type helmReleaseSummaryPayload struct {
+	Name      string          `json:"name,omitempty"`
+	Namespace string          `json:"namespace,omitempty"`
+	Version   int             `json:"version,omitempty"`
+	Info      *releasev1.Info `json:"info,omitempty"`
+	Config    map[string]any  `json:"config,omitempty"`
+	Chart     *struct {
+		Metadata *struct {
+			Name       string `json:"name,omitempty"`
+			Version    string `json:"version,omitempty"`
+			AppVersion string `json:"appVersion,omitempty"`
+			Icon       string `json:"icon,omitempty"`
+		} `json:"metadata"`
+		Values map[string]any `json:"values"`
+	} `json:"chart,omitempty"`
+}
+
+// decodeHelmReleaseSummary decodes only the metadata, status, and values fields needed
+// by getReleaseInfo, skipping large Manifest, Hooks, Templates, and Files sections.
+func decodeHelmReleaseSummary(secret *corev1.Secret) (*releaseInfo, string, int, error) {
+	var p helmReleaseSummaryPayload
+	if err := decodeHelmReleasePayload(secret, &p); err != nil {
+		return nil, "", 0, err
+	}
+	if p.Info == nil {
+		return nil, "", 0, errors.New("helm release secret missing info section")
+	}
+	fullValues := make(map[string]any)
+	if p.Chart != nil {
+		for k, v := range p.Chart.Values {
+			fullValues[k] = v
+		}
+	}
+	if err := mergo.Merge(&fullValues, p.Config, mergo.WithOverride); err != nil {
+		fullValues = p.Config
+	}
+	element := &releaseInfo{
+		ReleaseName:      p.Name,
+		ReleaseNamespace: p.Namespace,
+		Revision:         strconv.Itoa(p.Version),
+		Status:           p.Info.Status.String(),
+		ReleaseLabels:    filterHelmSystemLabels(secret.Labels),
+		Values:           p.Config,
+		FullValues:       fullValues,
+	}
+	if p.Chart != nil && p.Chart.Metadata != nil {
+		element.AppVersion = p.Chart.Metadata.AppVersion
+		element.Chart = p.Chart.Metadata.Name
+		element.ChartVersion = p.Chart.Metadata.Version
+		element.Icon = p.Chart.Metadata.Icon
+	}
+	if lastDeployed := p.Info.LastDeployed; !lastDeployed.IsZero() {
+		element.Updated = metav1.Time{Time: lastDeployed}
+	}
+	return element, p.Name, p.Version, nil
 }
 
 // getLatestHelmReleaseBySecret finds the highest-version Helm release Secret via a
@@ -3718,7 +3853,7 @@ func getReleaseInfo(ctx context.Context, releaseName, releaseNamespace, kubeconf
 			}
 			if ok {
 				cacheKey = helmReleaseCacheKey{
-					clusterID:   entry.Identity,
+					clusterID:   entry.ClusterKey,
 					namespace:   releaseNamespace,
 					releaseName: releaseName,
 					secretName:  latest.Name,
@@ -3728,16 +3863,15 @@ func getReleaseInfo(ctx context.Context, releaseName, releaseNamespace, kubeconf
 				if cached, hit := lookupCachedHelmReleaseInfo(cacheKey); hit {
 					return cached, nil
 				}
-				// Cold miss: fetch and decode ONLY the single latest release Secret instead of
-				// running Helm Storage.Last / Secrets.Query over every historical revision.
+				// Cold miss: fetch and stream-decode ONLY the single latest release Secret's
+				// summary fields instead of downloading every historical revision.
 				if entry.Clientset != nil {
 					if secret, getErr := entry.Clientset.CoreV1().Secrets(releaseNamespace).Get(ctx, latest.Name, metav1.GetOptions{}); getErr == nil {
-						decoded, decErr := decodeHelmReleaseSecret(secret)
+						info, decodedName, decodedVer, decErr := decodeHelmReleaseSummary(secret)
 						if errors.Is(decErr, errHelmReleaseTooLarge) {
 							return nil, decErr
 						}
-						if decErr == nil && decoded != nil && decoded.Version == latestVer && decoded.Name == releaseName {
-							info := releaseToReleaseInfo(decoded)
+						if decErr == nil && info != nil && decodedVer == latestVer && decodedName == releaseName {
 							if secret.UID != "" && secret.ResourceVersion != "" {
 								resolvedKey := cacheKey
 								resolvedKey.secretUID = string(secret.UID)
@@ -3839,8 +3973,7 @@ func recoverRelease(ctx context.Context, clusterSummary *configv1beta1.ClusterSu
 			fmt.Sprintf("Forcing metadata purge to break deadlock %s/%s",
 				requestedChart.ReleaseNamespace, secretName))
 
-		cacheMgr := clustercache.GetManager()
-		remoteClient, err := cacheMgr.GetKubernetesClient(ctx, getManagementClusterClient(),
+		remoteClient, err := getCachedRemoteClient(ctx,
 			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 			"", "", clusterSummary.Spec.ClusterType, logger)
 		if err != nil {
@@ -4681,7 +4814,7 @@ func collectResourcesFromManagedHelmChartsForDriftDetection(ctx context.Context,
 					}
 					if metaOK {
 						driftKey := helmDriftCacheKey{
-							clusterID:   entry.Identity,
+							clusterID:   entry.ClusterKey,
 							namespace:   instantiatedChart.ReleaseNamespace,
 							releaseName: instantiatedChart.ReleaseName,
 							secretName:  latest.Name,

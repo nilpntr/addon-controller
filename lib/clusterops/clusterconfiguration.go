@@ -514,24 +514,36 @@ func flushCCTimestampRefresh(ccKey types.NamespacedName, expected *ccPendingBatc
 	attempt := 0
 	_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		reader := client.Reader(c)
+		fromLive := false
 		if attempt > 0 {
 			InvalidateClusterConfigurationCache(ccKey.Namespace, ccKey.Name)
 			if live := getCCAPIReaderFor(c); live != nil {
 				reader = live
+				fromLive = true
 			}
 		}
 		attempt++
 
 		cc := &configv1beta1.ClusterConfiguration{}
-		if err := reader.Get(ctx, ccKey, cc); err != nil {
+		var getOpts []client.GetOption
+		if !fromLive {
+			getOpts = []client.GetOption{client.UnsafeDisableDeepCopy}
+		}
+		if err := reader.Get(ctx, ccKey, cc, getOpts...); err != nil {
 			if apierrors.IsNotFound(err) {
 				DropClusterConfigurationPending(ccKey.Namespace, ccKey.Name)
 				return nil
 			}
 			return err
 		}
+		rawInformer := cc
 		if attempt == 1 {
 			cc, _ = resolveCachedClusterConfiguration(c, ccKey, cc)
+		}
+		// Never mutate an informer-shared object (even when resolveCachedClusterConfiguration
+		// returns current unchanged on equal RV).
+		if cc == rawInformer && !fromLive {
+			cc = cc.DeepCopy()
 		}
 
 		changed := false
@@ -689,16 +701,24 @@ func UpdateClusterConfigurationReturningPrev(ctx context.Context, c client.Clien
 		hasPrevSection = false
 
 		reader := client.Reader(c)
+		fromLive := false
 		if attempt > 0 {
 			InvalidateClusterConfigurationCache(clusterNamespace, ccName)
 			if live := getCCAPIReaderFor(c); live != nil {
 				reader = live
+				fromLive = true
 			}
 		}
 		attempt++
-		// Get ClusterConfiguration for managed Cluster
+		// Get ClusterConfiguration for managed Cluster. Use UnsafeDisableDeepCopy on
+		// informer reads so tryReadOnlyCCFastPath avoids copying the entire Status;
+		// any write path below DeepCopies before mutating.
 		clusterConfiguration := &configv1beta1.ClusterConfiguration{}
-		getErr := reader.Get(ctx, ccKey, clusterConfiguration)
+		var getOpts []client.GetOption
+		if !fromLive {
+			getOpts = []client.GetOption{client.UnsafeDisableDeepCopy}
+		}
+		getErr := reader.Get(ctx, ccKey, clusterConfiguration, getOpts...)
 		if getErr != nil {
 			if apierrors.IsNotFound(getErr) && clean {
 				return nil
@@ -723,9 +743,15 @@ func UpdateClusterConfigurationReturningPrev(ctx context.Context, c client.Clien
 			}
 		}
 
+		rawInformer := clusterConfiguration
 		fromWriteThroughCache := false
 		if attempt == 1 {
 			clusterConfiguration, fromWriteThroughCache = resolveCachedClusterConfiguration(c, ccKey, clusterConfiguration)
+		}
+		// Never mutate an informer-shared object (resolveCachedClusterConfiguration returns
+		// current unchanged with fromWriteThroughCache=true when cachedRV == curRV).
+		if clusterConfiguration == rawInformer && !fromLive {
+			clusterConfiguration = clusterConfiguration.DeepCopy()
 		}
 
 		var index int
@@ -737,7 +763,7 @@ func UpdateClusterConfigurationReturningPrev(ctx context.Context, c client.Clien
 			}
 			// If section is missing on a cached read, re-read live into a fresh object before
 			// upserting so we never merge JSON over stale fields or duplicate an entry.
-			if live := getCCAPIReaderFor(c); live != nil && reader != live {
+			if live := getCCAPIReaderFor(c); live != nil && !fromLive {
 				fresh := &configv1beta1.ClusterConfiguration{}
 				if liveErr := live.Get(ctx, ccKey, fresh); liveErr == nil {
 					clusterConfiguration = fresh

@@ -33,7 +33,6 @@ import (
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
-	"github.com/projectsveltos/libsveltos/lib/clustercache"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 )
@@ -319,10 +318,9 @@ func skipUpgrading(ctx context.Context, c client.Client, cluster client.Object,
 		return ok, nil
 	}
 
-	// Kubeconfig Secret read: must bypass any Secret-cache scoping, so use the
-	// direct client rather than c.
-	cacheMgr := clustercache.GetManager()
-	managedClient, err := cacheMgr.GetKubernetesClient(ctx, getManagementClusterClient(), cluster.GetNamespace(), cluster.GetName(),
+	// Kubeconfig Secret read: bypass the informer cache on clustercache miss so
+	// post-401 re-reads always see freshly rotated tokens.
+	managedClient, err := getCachedRemoteClient(ctx, cluster.GetNamespace(), cluster.GetName(),
 		"", "", clusterproxy.GetClusterType(clusterRef), logger)
 	if err != nil {
 		logger.V(logs.LogDebug).Error(err, "failed to get managed client")
