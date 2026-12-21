@@ -24,6 +24,7 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -61,6 +62,10 @@ type manager struct {
 	// Value: stop channel
 	watchers map[schema.GroupVersionKind]context.CancelFunc
 
+	// Tracks whether a watched GVK is cluster-scoped, populated from the fresh
+	// discovery RESTMapping performed when starting each watcher.
+	clusterScopedGVKs map[schema.GroupVersionKind]bool
+
 	// List of ClusterSummary requesting a watcher for a given GVK
 	// Those are resources deployed in the management cluster. ClusterSummaries
 	// need to watch those resources and reconcile when those resources are modified
@@ -94,6 +99,7 @@ func initializeManager(l logr.Logger, config *rest.Config, c client.Client) {
 			managerInstance = &manager{log: l, Client: c, config: config}
 			managerInstance.watchMu = &sync.RWMutex{}
 			managerInstance.watchers = make(map[schema.GroupVersionKind]context.CancelFunc)
+			managerInstance.clusterScopedGVKs = make(map[schema.GroupVersionKind]bool)
 			managerInstance.requestorForMgmtResourcesKustomizeRef = make(map[schema.GroupVersionKind]*libsveltosset.Set)
 			managerInstance.requestorForMgmtResourcesPolicyRef = make(map[schema.GroupVersionKind]*libsveltosset.Set)
 			managerInstance.requestorForTemplateResourceRefs = make(map[schema.GroupVersionKind]*libsveltosset.Set)
@@ -158,16 +164,7 @@ func (m *manager) startWatcherForTemplateResourceRef(ctx context.Context, gvk sc
 		Name:       clusterSummary.Name,
 	}
 
-	resource := ref.Resource
-
-	var err error
-	// If namespace is not defined, default to cluster namespace
-	resource.Namespace, err = getTemplateResourceNamespace(ctx, clusterSummary, ref)
-	if err != nil {
-		return err
-	}
-
-	resource.Name, err = getTemplateResourceName(ctx, clusterSummary, ref)
+	name, err := getTemplateResourceName(ctx, clusterSummary, ref)
 	if err != nil {
 		return err
 	}
@@ -175,15 +172,35 @@ func (m *manager) startWatcherForTemplateResourceRef(ctx context.Context, gvk sc
 	m.watchMu.Lock()
 	defer m.watchMu.Unlock()
 
+	err = m.startWatcher(ctx, &gvk)
+	if err != nil {
+		return err
+	}
+
+	ns, err := m.templateResourceWatchNamespaceLocked(ctx, gvk, clusterSummary, ref)
+	if err != nil {
+		if m.canStopWatcher(gvk) {
+			if cancel, ok := m.watchers[gvk]; ok {
+				cancel()
+				delete(m.watchers, gvk)
+				delete(m.clusterScopedGVKs, gvk)
+			}
+		}
+		return err
+	}
+
+	resource := corev1.ObjectReference{
+		APIVersion: gvk.GroupVersion().String(),
+		Kind:       gvk.Kind,
+		Namespace:  ns,
+		Name:       name,
+	}
+
 	m.log.V(logs.LogDebug).Info(fmt.Sprintf("request to watch %s %s/%s from %s/%s",
 		gvk.String(),
 		resource.Namespace, resource.Name,
 		clusterSummary.Namespace, clusterSummary.Name))
 
-	err = m.startWatcher(ctx, &gvk)
-	if err != nil {
-		return err
-	}
 	if _, ok := m.requestorForTemplateResourceRefs[gvk]; !ok {
 		s := &libsveltosset.Set{}
 		m.requestorForTemplateResourceRefs[gvk] = s
@@ -262,6 +279,7 @@ func (m *manager) stopStaleWatchForMgmtResource(currentResources map[corev1.Obje
 				m.log.V(logs.LogInfo).Info(fmt.Sprintf("stop watching gvk: %s", gvk.String()))
 				cancel()
 				delete(m.watchers, gvk)
+				delete(m.clusterScopedGVKs, gvk)
 			}
 		}
 	}
@@ -291,33 +309,31 @@ func (m *manager) stopStaleWatchForTemplateResourceRef(ctx context.Context,
 		Name:       clusterSummary.Name,
 	}
 
+	m.watchMu.Lock()
+	defer m.watchMu.Unlock()
+
 	currentGVKs := make(map[schema.GroupVersionKind]bool)
 	currentResources := make(map[corev1.ObjectReference]bool)
 	if !removeAll {
 		for i := range clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs {
-			resource := &clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs[i].Resource
-			var err error
-			resource.Namespace, err = getTemplateResourceNamespace(ctx, clusterSummary,
-				&clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs[i])
+			ref := &clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs[i]
+			gvk := schema.FromAPIVersionAndKind(ref.Resource.APIVersion, ref.Resource.Kind)
+			ns, err := m.templateResourceWatchNamespaceLocked(ctx, gvk, clusterSummary, ref)
 			if err != nil {
 				continue
 			}
-			resource.Name, _ = getTemplateResourceName(ctx, clusterSummary,
-				&clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs[i])
+			name, _ := getTemplateResourceName(ctx, clusterSummary, ref)
 
-			currentResources[*resource] = true
-
-			gvk := schema.GroupVersionKind{
-				Kind:    resource.Kind,
-				Group:   resource.GroupVersionKind().Group,
-				Version: resource.GroupVersionKind().Version,
+			resource := corev1.ObjectReference{
+				APIVersion: gvk.GroupVersion().String(),
+				Kind:       gvk.Kind,
+				Namespace:  ns,
+				Name:       name,
 			}
+			currentResources[resource] = true
 			currentGVKs[gvk] = true
 		}
 	}
-
-	m.watchMu.Lock()
-	defer m.watchMu.Unlock()
 
 	for gvk := range m.requestorForTemplateResourceRefs {
 		if currentGVKs[gvk] {
@@ -334,6 +350,7 @@ func (m *manager) stopStaleWatchForTemplateResourceRef(ctx context.Context,
 				m.log.V(logs.LogInfo).Info(fmt.Sprintf("stop watching gvk: %s", gvk.String()))
 				cancel()
 				delete(m.watchers, gvk)
+				delete(m.clusterScopedGVKs, gvk)
 			}
 		}
 	}
@@ -369,7 +386,7 @@ func (m *manager) startWatcher(ctx context.Context, gvk *schema.GroupVersionKind
 
 	logger.V(logs.LogInfo).Info("start watcher")
 
-	lw, err := m.getListerWatcher(gvk)
+	lw, clusterScoped, err := m.getListerWatcher(gvk)
 	if err != nil {
 		logger.Error(err, "Failed to get lister watcher")
 		return err
@@ -378,6 +395,10 @@ func (m *manager) startWatcher(ctx context.Context, gvk *schema.GroupVersionKind
 	// cancel is stored in m.watchers and called when the watcher is stopped.
 	watcherCtx, cancel := context.WithCancel(ctx)
 	m.watchers[*gvk] = cancel
+	if m.clusterScopedGVKs == nil {
+		m.clusterScopedGVKs = make(map[schema.GroupVersionKind]bool)
+	}
+	m.clusterScopedGVKs[*gvk] = clusterScoped
 
 	// Nothing here ever reads a resource back out of this watcher: react() below only needs
 	// the identity (and, for the "ignore status changes" case, the Generation) of the object
@@ -396,24 +417,25 @@ func (m *manager) startWatcher(ctx context.Context, gvk *schema.GroupVersionKind
 }
 
 // getListerWatcher returns a cache.ListerWatcher scoped to gvk's resource, cluster-wide -
-// matching the scope the previous SharedIndexInformer-based watcher used.
-func (m *manager) getListerWatcher(gvk *schema.GroupVersionKind) (cache.ListerWatcher, error) {
+// matching the scope the previous SharedIndexInformer-based watcher used - along with whether
+// gvk is cluster-scoped.
+func (m *manager) getListerWatcher(gvk *schema.GroupVersionKind) (cache.ListerWatcher, bool, error) {
 	d, err := dynamic.NewForConfig(m.config)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	dc := discovery.NewDiscoveryClientForConfigOrDie(m.config)
 	groupResources, err := restmapper.GetAPIGroupResources(dc)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	mapper := restmapper.NewDiscoveryRESTMapper(groupResources)
 
 	mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 	if err != nil {
 		// getListerWatcher is only called after verifying resource is installed.
-		return nil, err
+		return nil, false, err
 	}
 
 	resourceId := schema.GroupVersionResource{
@@ -431,7 +453,7 @@ func (m *manager) getListerWatcher(gvk *schema.GroupVersionKind) (cache.ListerWa
 		WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
 			return resourceClient.Watch(ctx, options)
 		},
-	}, nil
+	}, mapping.Scope.Name() == meta.RESTScopeNameRoot, nil
 }
 
 // discardingStore implements cache.ReflectorStore for use with a cache.Reflector, but never
@@ -775,4 +797,45 @@ func (m *manager) setResourceMapEntryForFeatureID(resource *corev1.ObjectReferen
 		// No resources can be deployed in the management cluster because of helm
 		panic(1)
 	}
+}
+
+func (m *manager) templateResourceWatchNamespaceLocked(ctx context.Context, gvk schema.GroupVersionKind,
+	clusterSummary *configv1beta1.ClusterSummary, ref *configv1beta1.TemplateResourceRef) (string, error) {
+
+	if clusterScoped, ok := m.clusterScopedGVKs[gvk]; ok {
+		if clusterScoped {
+			return "", nil
+		}
+		return getTemplateResourceNamespace(ctx, clusterSummary, ref)
+	}
+	return templateResourceWatchNamespace(ctx, clusterSummary, ref)
+}
+
+func templateResourceWatchNamespace(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
+	ref *configv1beta1.TemplateResourceRef) (string, error) {
+
+	gvk := schema.FromAPIVersionAndKind(ref.Resource.APIVersion, ref.Resource.Kind)
+	if isClusterScopedTemplateResourceGVK(gvk) {
+		return "", nil
+	}
+	return getTemplateResourceNamespace(ctx, clusterSummary, ref)
+}
+
+func isClusterScopedTemplateResourceGVK(gvk schema.GroupVersionKind) bool {
+	if c := getManagementClusterClient(); c != nil && c.RESTMapper() != nil {
+		if mapping, err := c.RESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version); err == nil {
+			return mapping.Scope.Name() == meta.RESTScopeNameRoot
+		}
+	}
+	mapper := getManagementClusterMapper()
+	if mapper == nil {
+		return false
+	}
+	mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	if err != nil && meta.IsNoMatchError(err) {
+		invalidateManagementClusterCachedDiscover()
+		resetManagementClusterMapper()
+		mapping, err = mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	}
+	return err == nil && mapping.Scope.Name() == meta.RESTScopeNameRoot
 }
