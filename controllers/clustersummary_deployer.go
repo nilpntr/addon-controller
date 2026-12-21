@@ -270,10 +270,7 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 			return newAsyncPendingError("feature is still being provisioned")
 		}
 	} else {
-		if isPullMode && pullmode.IsBeingProvisioned(ctx, r.Client, clusterSummary.Spec.ClusterNamespace,
-			clusterSummary.Spec.ClusterName, configv1beta1.ClusterSummaryKind, clusterSummary.Name, string(f.id),
-			logger) {
-
+		if isPullMode && r.shouldCheckPullModeStatus(ctx, clusterSummary, f.id, isConfigSame, logger) {
 			return r.proceedDeployingFeatureInPullMode(ctx, clusterSummaryScope, f, isConfigSame, currentHash, logger)
 		}
 		logger.V(logs.LogDebug).Info("no result is available. mark status as provisioning")
@@ -420,7 +417,7 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeatureInPullMode(ctx context
 	var isProcessingMismatch bool
 
 	if isConfigSame {
-		pullmodeHash, err := pullmode.GetRequestorHash(ctx, getManagementClusterClient(),
+		pullmodeHash, err := pullmode.GetRequestorHash(ctx, r.pullModeClient(),
 			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 			configv1beta1.ClusterSummaryKind, clusterSummary.Name, string(f.id), logger)
 		if err != nil {
@@ -760,7 +757,7 @@ func (r *ClusterSummaryReconciler) processUndeployResultInPullMode(ctx context.C
 
 	clusterSummary := clusterSummaryScope.ClusterSummary
 
-	agentStatus, err := pullmode.GetRemoveStatus(ctx, r.Client, clusterSummary.Spec.ClusterNamespace,
+	agentStatus, err := pullmode.GetRemoveStatus(ctx, r.pullModeClient(), clusterSummary.Spec.ClusterNamespace,
 		clusterSummary.Spec.ClusterName, configv1beta1.ClusterSummaryKind, clusterSummary.Name, string(f.id), logger)
 	if err != nil {
 		if apierrors.IsNotFound(err) && r.isFeatureWaitingForAgentRemoval(clusterSummaryScope, f.id) {
@@ -855,7 +852,7 @@ func (r *ClusterSummaryReconciler) proceesAgentDeploymentStatus(ctx context.Cont
 
 	clusterSummary := clusterSummaryScope.ClusterSummary
 
-	status, err := pullmode.GetDeploymentStatus(ctx, r.Client, clusterSummary.Spec.ClusterNamespace,
+	status, err := pullmode.GetDeploymentStatus(ctx, r.pullModeClient(), clusterSummary.Spec.ClusterNamespace,
 		clusterSummary.Spec.ClusterName, configv1beta1.ClusterSummaryKind, clusterSummary.Name, string(f.id), logger)
 
 	if status != nil {
@@ -910,6 +907,37 @@ func (r *ClusterSummaryReconciler) proceesAgentDeploymentStatus(ctx context.Cont
 		return nil, false
 	}
 	return status.DeploymentStatus, false
+}
+
+// shouldCheckPullModeStatus reports whether a pull-mode feature with no in-memory
+// deployer result should inspect the agent's ConfigurationGroup status rather than
+// re-staging. Beyond pullmode.IsBeingProvisioned, this covers agent-reported
+// FeatureStatusFailed and ProcessingMismatch after FastDeployer's completion wakeup
+// has already consumed the staging result, so ConsecutiveFailures and
+// MaxConsecutiveFailures are still honored and in-flight generations are not reset.
+func (r *ClusterSummaryReconciler) shouldCheckPullModeStatus(ctx context.Context,
+	clusterSummary *configv1beta1.ClusterSummary, featureID libsveltosv1beta1.FeatureID,
+	isConfigSame bool, logger logr.Logger,
+) bool {
+
+	pmClient := r.pullModeClient()
+	if pullmode.IsBeingProvisioned(ctx, pmClient, clusterSummary.Spec.ClusterNamespace,
+		clusterSummary.Spec.ClusterName, configv1beta1.ClusterSummaryKind, clusterSummary.Name, string(featureID),
+		logger) {
+
+		return true
+	}
+	if !isConfigSame {
+		return false
+	}
+	status, err := pullmode.GetDeploymentStatus(ctx, pmClient, clusterSummary.Spec.ClusterNamespace,
+		clusterSummary.Spec.ClusterName, configv1beta1.ClusterSummaryKind, clusterSummary.Name, string(featureID),
+		logger)
+	if pullmode.IsProcessingMismatch(err) {
+		return true
+	}
+	return err == nil && status != nil && status.DeploymentStatus != nil &&
+		*status.DeploymentStatus == libsveltosv1beta1.FeatureStatusFailed
 }
 
 // isFeatureStatusPresent returns true if feature status is set.

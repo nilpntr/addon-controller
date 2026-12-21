@@ -343,6 +343,14 @@ func (r *ClusterSummaryReconciler) NotifyDeployerComplete(
 		return
 	}
 
+	// DryRun workers always return DryRunReconciliationError after writing reports or
+	// committing a pull-mode ConfigurationGroup. Let the normal requeue schedule drive
+	// the next cycle instead of immediately re-triggering and discarding staged bundles.
+	var dryRunErr *configv1beta1.DryRunReconciliationError
+	if errors.As(jobErr, &dryRunErr) {
+		return
+	}
+
 	r.failBackoffMu.Lock()
 	if r.failBackoffCounts == nil {
 		r.failBackoffCounts = make(map[deployerBackoffKey]int)
@@ -1035,7 +1043,7 @@ func (r *ClusterSummaryReconciler) proceedDeployingClusterSummary(ctx context.Co
 			return reconcile.Result{RequeueAfter: r.HealthErrorRetryTime}, nil
 		}
 
-		if isAsyncPendingError(err) {
+		if isAsyncPendingError(err) && !clusterSummaryScope.IsDryRunSync() {
 			// Normal async deployer handoff (queued or in-progress): do not impose a
 			// NextReconcileTime cooldown or consecutive-failure backoff; FastDeployer's
 			// OnComplete callback wakes this ClusterSummary immediately when done, while
@@ -2236,8 +2244,9 @@ func (r *ClusterSummaryReconciler) updateClusterShardPair(ctx context.Context,
 	return nil
 }
 
-// directGetClient delegates Get to an uncached APIReader while delegating mutations to Client,
-// preventing stale-cache 409 conflicts when updating the shared clustersharding ConfigMap.
+// directGetClient delegates Get and List to an uncached APIReader while delegating
+// mutations to Client, preventing stale-cache 409 conflicts on shared ConfigMaps and
+// stale ConfigurationGroup reads right after pull-mode staging completes.
 type directGetClient struct {
 	client.Client
 	reader client.Reader
@@ -2247,7 +2256,18 @@ func (d *directGetClient) Get(ctx context.Context, key client.ObjectKey, obj cli
 	return d.reader.Get(ctx, key, obj, opts...)
 }
 
+func (d *directGetClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	return d.reader.List(ctx, list, opts...)
+}
+
 func (r *ClusterSummaryReconciler) shardConfigMapClient() client.Client {
+	if managementClusterAPIReader != nil {
+		return &directGetClient{Client: r.Client, reader: managementClusterAPIReader}
+	}
+	return r.Client
+}
+
+func (r *ClusterSummaryReconciler) pullModeClient() client.Client {
 	if managementClusterAPIReader != nil {
 		return &directGetClient{Client: r.Client, reader: managementClusterAPIReader}
 	}
