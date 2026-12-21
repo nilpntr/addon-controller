@@ -29,10 +29,8 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
+	"hash"
 	"math"
 	"net"
 	"net/http"
@@ -40,7 +38,6 @@ import (
 	"slices"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -49,7 +46,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/client-go/discovery"
 	memory "k8s.io/client-go/discovery/cached"
@@ -74,29 +70,6 @@ const (
 	maxAppliedStates   = 4096
 	remoteHTTP2Shards  = 4
 )
-
-// AppliedObjectKey identifies a Kubernetes object within one target cluster Entry.
-type AppliedObjectKey struct {
-	GVK       schema.GroupVersionKind
-	Namespace string
-	Name      string
-}
-
-// AppliedObjectState records the last server-confirmed UID, ResourceVersion, hash, and
-// ownership metadata written by this controller for an object so subsequent updates by
-// the same owner/reference can use 1-RTT RV-guarded Server-Side Apply without a pre-GET.
-type AppliedObjectState struct {
-	UID             types.UID
-	ResourceVersion string
-	PolicyHash      string
-	OwnerKind       string
-	OwnerNamespace  string
-	OwnerName       string
-	OwnerUID        types.UID
-	RefKind         string
-	RefNamespace    string
-	RefName         string
-}
 
 // Entry holds reusable Kubernetes clients and cached discovery state for one rest.Config identity.
 type Entry struct {
@@ -195,94 +168,6 @@ func (e *Entry) ForgetNamespace(ns string) {
 	e.nsMu.Lock()
 	delete(e.knownNS, ns)
 	e.nsMu.Unlock()
-}
-
-// GetAppliedState returns the last server-confirmed applied state for key on this Entry.
-func (e *Entry) GetAppliedState(key AppliedObjectKey) (AppliedObjectState, bool) {
-	if e == nil {
-		return AppliedObjectState{}, false
-	}
-	e.appliedMu.RLock()
-	st, ok := e.appliedStates[key]
-	e.appliedMu.RUnlock()
-	return st, ok
-}
-
-// HasAppliedState reports whether key has a server-confirmed applied state on this Entry.
-func (e *Entry) HasAppliedState(key AppliedObjectKey) bool {
-	if e == nil {
-		return false
-	}
-	e.appliedMu.RLock()
-	st, ok := e.appliedStates[key]
-	e.appliedMu.RUnlock()
-	return ok && st.ResourceVersion != ""
-}
-
-// SetAppliedState records the last server-confirmed applied state for key on this Entry.
-func (e *Entry) SetAppliedState(key AppliedObjectKey, state AppliedObjectState) {
-	if e == nil || state.ResourceVersion == "" {
-		return
-	}
-	e.appliedMu.Lock()
-	if e.appliedStates == nil {
-		e.appliedStates = make(map[AppliedObjectKey]AppliedObjectState)
-	}
-	if len(e.appliedStates) >= maxAppliedStates {
-		clear(e.appliedStates)
-	}
-	e.appliedStates[key] = state
-	e.appliedMu.Unlock()
-}
-
-// ForgetAppliedState removes key from the applied-state cache (e.g. after conflict or undeploy).
-func (e *Entry) ForgetAppliedState(key AppliedObjectKey) {
-	if e == nil {
-		return
-	}
-	e.appliedMu.Lock()
-	delete(e.appliedStates, key)
-	e.appliedMu.Unlock()
-}
-
-// RecordAppliedConflict forgets key and puts it on an optimistic-SSA cooldown so objects
-// whose ResourceVersion is frequently mutated by other controllers (e.g. Deployment status)
-// do not repeatedly pay a 409 Conflict + fallback round trip.
-func (e *Entry) RecordAppliedConflict(key AppliedObjectKey, cooldown time.Duration) {
-	if e == nil {
-		return
-	}
-	now := time.Now()
-	e.appliedMu.Lock()
-	delete(e.appliedStates, key)
-	if cooldown > 0 {
-		if e.appliedCooldowns == nil {
-			e.appliedCooldowns = make(map[AppliedObjectKey]time.Time)
-		}
-		if len(e.appliedCooldowns) >= maxAppliedStates {
-			for k, exp := range e.appliedCooldowns {
-				if !now.Before(exp) {
-					delete(e.appliedCooldowns, k)
-				}
-			}
-			if len(e.appliedCooldowns) >= maxAppliedStates {
-				clear(e.appliedCooldowns)
-			}
-		}
-		e.appliedCooldowns[key] = now.Add(cooldown)
-	}
-	e.appliedMu.Unlock()
-}
-
-// IsAppliedCoolingDown reports whether optimistic SSA is currently cooling down for key.
-func (e *Entry) IsAppliedCoolingDown(key AppliedObjectKey) bool {
-	if e == nil {
-		return false
-	}
-	e.appliedMu.RLock()
-	exp, ok := e.appliedCooldowns[key]
-	e.appliedMu.RUnlock()
-	return ok && time.Now().Before(exp)
 }
 
 func (e *Entry) clearMappingCache() {
@@ -417,66 +302,6 @@ func (e *Entry) ForceResetDiscovery() {
 	e.Mapper.Reset()
 	e.clearMappingCache()
 	e.lastReset = time.Now()
-}
-
-// PatchApplyMetadata sends a Server-Side Apply PATCH and decodes only
-// metadata.uid and metadata.resourceVersion from the response.
-func (e *Entry) PatchApplyMetadata(ctx context.Context, mapping *meta.RESTMapping,
-	namespace, name string, data []byte) (uid types.UID, resourceVersion string, err error) {
-	if e == nil || e.rawREST == nil || mapping == nil {
-		return "", "", errors.New("k8scache: missing REST client or mapping for PatchApplyMetadata")
-	}
-	if name == "" {
-		return "", "", errors.New("k8scache: empty object name")
-	}
-	if errs := rest.IsValidPathSegmentName(name); len(errs) > 0 {
-		return "", "", fmt.Errorf("k8scache: invalid object name %q: %s", name, strings.Join(errs, "; "))
-	}
-	var segs []string
-	if mapping.Resource.Group == "" {
-		segs = []string{"api", mapping.Resource.Version}
-	} else {
-		segs = []string{"apis", mapping.Resource.Group, mapping.Resource.Version}
-	}
-	if mapping.Scope.Name() == meta.RESTScopeNameNamespace {
-		if namespace == "" {
-			return "", "", errors.New("k8scache: empty namespace for namespaced resource")
-		}
-		if errs := rest.IsValidPathSegmentName(namespace); len(errs) > 0 {
-			return "", "", fmt.Errorf("k8scache: invalid namespace %q: %s", namespace, strings.Join(errs, "; "))
-		}
-		segs = append(segs, "namespaces", namespace)
-	}
-	segs = append(segs, mapping.Resource.Resource, name)
-
-	rc, err := e.rawREST.Patch(types.ApplyPatchType).
-		AbsPath(segs...).
-		Param("fieldManager", "application/apply-patch").
-		Param("force", "true").
-		SetHeader("Accept", "application/json").
-		Body(data).
-		Stream(ctx)
-	if err != nil {
-		return "", "", err
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(rc, 64<<10))
-		_ = rc.Close()
-	}()
-	const maxPatchResponseBytes = 32 << 20
-	var metaResp struct {
-		Metadata struct {
-			UID             types.UID `json:"uid"`
-			ResourceVersion string    `json:"resourceVersion"`
-		} `json:"metadata"`
-	}
-	if decErr := json.NewDecoder(io.LimitReader(rc, maxPatchResponseBytes)).Decode(&metaResp); decErr != nil {
-		return "", "", decErr
-	}
-	if metaResp.Metadata.ResourceVersion == "" {
-		return "", "", errors.New("k8scache: empty resourceVersion in SSA patch response")
-	}
-	return metaResp.Metadata.UID, metaResp.Metadata.ResourceVersion, nil
 }
 
 // GetControllerClient returns a cached controller-runtime client.Client sharing
@@ -632,6 +457,46 @@ func isCacheable(cfg *rest.Config) bool {
 		cfg.AuthConfigPersister == nil
 }
 
+type hashWriter struct {
+	h   hash.Hash
+	buf [8]byte
+}
+
+func newHashWriter() hashWriter {
+	return hashWriter{h: sha256.New()}
+}
+
+func (w *hashWriter) writeBytes(b []byte) {
+	binary.LittleEndian.PutUint64(w.buf[:], uint64(len(b)))
+	_, _ = w.h.Write(w.buf[:])
+	_, _ = w.h.Write(b)
+}
+
+func (w *hashWriter) writeStr(s string) {
+	binary.LittleEndian.PutUint64(w.buf[:], uint64(len(s)))
+	_, _ = w.h.Write(w.buf[:])
+	_, _ = w.h.Write([]byte(s))
+}
+
+func (w *hashWriter) writeUint64(v uint64) {
+	binary.LittleEndian.PutUint64(w.buf[:], v)
+	_, _ = w.h.Write(w.buf[:])
+}
+
+func (w *hashWriter) writeBool(b bool) {
+	if b {
+		_, _ = w.h.Write([]byte{1})
+	} else {
+		_, _ = w.h.Write([]byte{0})
+	}
+}
+
+func (w *hashWriter) sum() [32]byte {
+	var out [32]byte
+	copy(out[:], w.h.Sum(nil))
+	return out
+}
+
 // ClusterEndpointKey computes a digest identifying the target Kubernetes API server
 // endpoint (Host + TLS server identity), independent of short-lived bearer tokens or
 // credentials. Only use this for post-auth resource caches keyed additionally by live
@@ -640,31 +505,14 @@ func ClusterEndpointKey(cfg *rest.Config) [32]byte {
 	if cfg == nil {
 		return [32]byte{}
 	}
-	h := sha256.New()
-	var lenBuf [8]byte
-	writeStr := func(s string) {
-		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
-		h.Write(lenBuf[:])
-		h.Write([]byte(s))
-	}
-	writeBytes := func(b []byte) {
-		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(b)))
-		h.Write(lenBuf[:])
-		h.Write(b)
-	}
-	writeStr(cfg.Host)
-	writeStr(cfg.APIPath)
-	writeStr(cfg.ServerName)
-	if cfg.Insecure {
-		h.Write([]byte{1})
-	} else {
-		h.Write([]byte{0})
-	}
-	writeStr(cfg.CAFile)
-	writeBytes(cfg.CAData)
-	var sum [32]byte
-	copy(sum[:], h.Sum(nil))
-	return sum
+	w := newHashWriter()
+	w.writeStr(cfg.Host)
+	w.writeStr(cfg.APIPath)
+	w.writeStr(cfg.ServerName)
+	w.writeBool(cfg.Insecure)
+	w.writeStr(cfg.CAFile)
+	w.writeBytes(cfg.CAData)
+	return w.sum()
 }
 
 // ConfigKey computes a length-prefixed, collision-resistant identity digest for all
@@ -673,43 +521,21 @@ func ConfigKey(cfg *rest.Config) [32]byte {
 	if cfg == nil {
 		return [32]byte{}
 	}
-	h := sha256.New()
-	var lenBuf [8]byte
-	writeBytes := func(b []byte) {
-		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(b)))
-		h.Write(lenBuf[:])
-		h.Write(b)
-	}
-	writeStr := func(s string) {
-		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
-		h.Write(lenBuf[:])
-		h.Write([]byte(s))
-	}
-	writeUint64 := func(v uint64) {
-		binary.LittleEndian.PutUint64(lenBuf[:], v)
-		h.Write(lenBuf[:])
-	}
-	writeBool := func(b bool) {
-		if b {
-			h.Write([]byte{1})
-		} else {
-			h.Write([]byte{0})
-		}
-	}
+	w := newHashWriter()
 
-	writeStr(cfg.Host)
-	writeStr(cfg.APIPath)
-	writeStr(cfg.Username)
-	writeStr(cfg.Password)
-	writeStr(cfg.BearerToken)
-	writeStr(cfg.BearerTokenFile)
+	w.writeStr(cfg.Host)
+	w.writeStr(cfg.APIPath)
+	w.writeStr(cfg.Username)
+	w.writeStr(cfg.Password)
+	w.writeStr(cfg.BearerToken)
+	w.writeStr(cfg.BearerTokenFile)
 
 	// Impersonation identity (including Extra map with sorted keys)
-	writeStr(cfg.Impersonate.UserName)
-	writeStr(cfg.Impersonate.UID)
-	writeUint64(uint64(len(cfg.Impersonate.Groups)))
+	w.writeStr(cfg.Impersonate.UserName)
+	w.writeStr(cfg.Impersonate.UID)
+	w.writeUint64(uint64(len(cfg.Impersonate.Groups)))
 	for _, g := range cfg.Impersonate.Groups {
-		writeStr(g)
+		w.writeStr(g)
 	}
 	if len(cfg.Impersonate.Extra) > 0 {
 		keys := make([]string, 0, len(cfg.Impersonate.Extra))
@@ -717,84 +543,82 @@ func ConfigKey(cfg *rest.Config) [32]byte {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		writeUint64(uint64(len(keys)))
+		w.writeUint64(uint64(len(keys)))
 		for _, k := range keys {
-			writeStr(k)
+			w.writeStr(k)
 			vals := cfg.Impersonate.Extra[k]
-			writeUint64(uint64(len(vals)))
+			w.writeUint64(uint64(len(vals)))
 			for _, v := range vals {
-				writeStr(v)
+				w.writeStr(v)
 			}
 		}
 	} else {
-		writeUint64(0)
+		w.writeUint64(0)
 	}
 
 	// TLS config
-	writeStr(cfg.ServerName)
-	writeStr(cfg.CAFile)
-	writeStr(cfg.CertFile)
-	writeStr(cfg.KeyFile)
-	writeBool(cfg.Insecure)
-	writeBytes(cfg.CAData)
-	writeBytes(cfg.CertData)
-	writeBytes(cfg.KeyData)
-	writeUint64(uint64(len(cfg.NextProtos)))
+	w.writeStr(cfg.ServerName)
+	w.writeStr(cfg.CAFile)
+	w.writeStr(cfg.CertFile)
+	w.writeStr(cfg.KeyFile)
+	w.writeBool(cfg.Insecure)
+	w.writeBytes(cfg.CAData)
+	w.writeBytes(cfg.CertData)
+	w.writeBytes(cfg.KeyData)
+	w.writeUint64(uint64(len(cfg.NextProtos)))
 	for _, p := range cfg.NextProtos {
-		writeStr(p)
+		w.writeStr(p)
 	}
 
 	// ExecProvider (e.g. EKS/GKE/AKS credential plugins)
 	if cfg.ExecProvider != nil {
-		writeBool(true)
-		writeStr(cfg.ExecProvider.Command)
-		writeStr(cfg.ExecProvider.APIVersion)
-		writeStr(cfg.ExecProvider.InstallHint)
-		writeStr(string(cfg.ExecProvider.InteractiveMode))
-		writeBool(cfg.ExecProvider.ProvideClusterInfo)
-		writeUint64(uint64(len(cfg.ExecProvider.Args)))
+		w.writeBool(true)
+		w.writeStr(cfg.ExecProvider.Command)
+		w.writeStr(cfg.ExecProvider.APIVersion)
+		w.writeStr(cfg.ExecProvider.InstallHint)
+		w.writeStr(string(cfg.ExecProvider.InteractiveMode))
+		w.writeBool(cfg.ExecProvider.ProvideClusterInfo)
+		w.writeUint64(uint64(len(cfg.ExecProvider.Args)))
 		for _, a := range cfg.ExecProvider.Args {
-			writeStr(a)
+			w.writeStr(a)
 		}
-		writeUint64(uint64(len(cfg.ExecProvider.Env)))
+		w.writeUint64(uint64(len(cfg.ExecProvider.Env)))
 		for _, env := range cfg.ExecProvider.Env {
-			writeStr(env.Name)
-			writeStr(env.Value)
+			w.writeStr(env.Name)
+			w.writeStr(env.Value)
 		}
 	} else {
-		writeBool(false)
+		w.writeBool(false)
 	}
 
 	// AuthProvider (e.g. OIDC)
 	if cfg.AuthProvider != nil {
-		writeBool(true)
-		writeStr(cfg.AuthProvider.Name)
+		w.writeBool(true)
+		w.writeStr(cfg.AuthProvider.Name)
 		keys := make([]string, 0, len(cfg.AuthProvider.Config))
 		for k := range cfg.AuthProvider.Config {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		writeUint64(uint64(len(keys)))
+		w.writeUint64(uint64(len(keys)))
 		for _, k := range keys {
-			writeStr(k)
-			writeStr(cfg.AuthProvider.Config[k])
+			w.writeStr(k)
+			w.writeStr(cfg.AuthProvider.Config[k])
 		}
 	} else {
-		writeBool(false)
+		w.writeBool(false)
 	}
 
 	// Rate limits, timeout, compression, user-agent & content type
-	writeUint64(uint64(math.Float32bits(cfg.QPS)))
+	w.writeUint64(uint64(math.Float32bits(cfg.QPS)))
 	var numBuf [24]byte
-	writeBytes(strconv.AppendInt(numBuf[:0], int64(cfg.Burst), 10))
-	writeBytes(strconv.AppendInt(numBuf[:0], int64(cfg.Timeout), 10))
-	writeBool(cfg.DisableCompression)
-	writeStr(cfg.UserAgent)
-	writeStr(cfg.ContentType)
+	w.writeBytes(strconv.AppendInt(numBuf[:0], int64(cfg.Burst), 10))
+	w.writeBytes(strconv.AppendInt(numBuf[:0], int64(cfg.Timeout), 10))
+	w.writeBool(cfg.DisableCompression)
+	w.writeStr(cfg.UserAgent)
+	w.writeStr(cfg.ContentType)
 
-	var sum [32]byte
-	copy(sum[:], h.Sum(nil))
-	return sum
+	return w.sum()
 }
 
 // Get returns a cached Entry for cfg, creating it once via singleflight on cache miss.
@@ -1000,35 +824,17 @@ var (
 )
 
 func computeShardedPoolKey(tcfg *transport.Config) shardedPoolKey {
-	h := sha256.New()
-	writeStr := func(s string) {
-		var lb [8]byte
-		binary.LittleEndian.PutUint64(lb[:], uint64(len(s)))
-		_, _ = h.Write(lb[:])
-		_, _ = h.Write([]byte(s))
-	}
-	writeBytes := func(b []byte) {
-		var lb [8]byte
-		binary.LittleEndian.PutUint64(lb[:], uint64(len(b)))
-		_, _ = h.Write(lb[:])
-		_, _ = h.Write(b)
-	}
-	if tcfg.TLS.Insecure {
-		_, _ = h.Write([]byte{1})
-	} else {
-		_, _ = h.Write([]byte{0})
-	}
-	writeStr(tcfg.TLS.ServerName)
-	writeBytes(tcfg.TLS.CAData)
-	writeBytes(tcfg.TLS.CertData)
-	writeBytes(tcfg.TLS.KeyData)
+	w := newHashWriter()
+	w.writeBool(tcfg.TLS.Insecure)
+	w.writeStr(tcfg.TLS.ServerName)
+	w.writeBytes(tcfg.TLS.CAData)
+	w.writeBytes(tcfg.TLS.CertData)
+	w.writeBytes(tcfg.TLS.KeyData)
 	for _, p := range tcfg.TLS.NextProtos {
-		writeStr(p)
+		w.writeStr(p)
 	}
-	var sum [32]byte
-	copy(sum[:], h.Sum(nil))
 	return shardedPoolKey{
-		tlsHash:            sum,
+		tlsHash:            w.sum(),
 		disableCompression: tcfg.DisableCompression,
 		dialHolder:         tcfg.DialHolder,
 	}

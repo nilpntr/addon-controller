@@ -17,68 +17,25 @@ limitations under the License.
 package otel_test
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
-
-	"go.opentelemetry.io/otel/attribute"
 
 	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 )
 
-func TestFileSpanExporterAndLifecycle(t *testing.T) {
-	tmpDir := t.TempDir()
-	traceFile := filepath.Join(tmpDir, "traces.jsonl")
-
-	shutdown, err := sveltosotel.Init(context.Background(), sveltosotel.Config{
-		ServiceName: "test-addon-controller",
-		TraceFile:   traceFile,
-		SampleRatio: 1.0,
-	})
+func TestDisabledWhenEndpointEmpty(t *testing.T) {
+	shutdown, err := sveltosotel.Init(context.Background(), sveltosotel.Config{})
 	if err != nil {
-		t.Fatalf("Init failed: %v", err)
-	}
-	if !sveltosotel.Enabled() {
-		t.Fatal("expected tracing to be enabled")
-	}
-
-	ctx, parent := sveltosotel.StartSpan(context.Background(), "parent.op",
-		attribute.String("test.key", "val"))
-	_, child := sveltosotel.StartSpan(ctx, "child.op")
-	sveltosotel.EndSpan(child, nil)
-	sveltosotel.EndSpan(parent, nil)
-
-	if err := shutdown(context.Background()); err != nil {
-		t.Fatalf("shutdown failed: %v", err)
+		t.Fatalf("Init(empty) failed: %v", err)
 	}
 	if sveltosotel.Enabled() {
-		t.Fatal("expected tracing to be disabled after shutdown")
+		t.Fatal("expected tracing to remain disabled when endpoint is empty")
 	}
-
-	f, err := os.Open(traceFile)
-	if err != nil {
-		t.Fatalf("open trace file: %v", err)
-	}
-	defer f.Close()
-
-	var records []sveltosotel.SpanRecord
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		var rec sveltosotel.SpanRecord
-		if err := json.Unmarshal(scanner.Bytes(), &rec); err != nil {
-			t.Fatalf("unmarshal span: %v", err)
-		}
-		records = append(records, rec)
-	}
-	if len(records) != 2 {
-		t.Fatalf("expected 2 spans, got %d", len(records))
-	}
-	if records[0].TraceID != records[1].TraceID {
-		t.Fatalf("expected same traceId for parent and child: %s vs %s", records[0].TraceID, records[1].TraceID)
+	_, span := sveltosotel.StartSpan(context.Background(), "noop.op")
+	sveltosotel.EndSpan(span, nil)
+	if err := shutdown(context.Background()); err != nil {
+		t.Fatalf("shutdown failed: %v", err)
 	}
 }
 

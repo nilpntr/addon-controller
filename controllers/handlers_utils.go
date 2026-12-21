@@ -44,7 +44,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/retry"
@@ -1168,94 +1167,23 @@ func collectContent(ctx context.Context, clusterSummary *configv1beta1.ClusterSu
 			section = instance
 		}
 
-		parsed, err := parseUnstructuredSection(section, logger)
+		elements, err := deployer.CustomSplit(section)
 		if err != nil {
 			errorMsg := fmt.Sprintf("failed to get policy from Data %.100s", section)
 			logger.Error(err, errorMsg)
 			return nil, fmt.Errorf("%s: %w", errorMsg, err)
 		}
-		policies = append(policies, parsed...)
-	}
-
-	return policies, nil
-}
-
-// parseUnstructuredSection decodes single- or multi-document YAML/JSON into Unstructured
-// objects in a single streaming pass without deployer.CustomSplit's decode -> yaml.Marshal
-// -> re-decode round-trip. Handles YAML string arrays (e.g. "- | apiVersion: ...") recursively
-// and falls back to deployer.CustomSplit/GetUnstructured for unusual non-map top-level docs.
-const maxYAMLArrayNesting = 2
-
-func parseUnstructuredSection(section string, logger logr.Logger) ([]*unstructured.Unstructured, error) {
-	return parseUnstructuredSectionDepth(section, logger, 0)
-}
-
-func parseUnstructuredSectionDepth(section string, logger logr.Logger, depth int) ([]*unstructured.Unstructured, error) {
-	if strings.TrimSpace(section) == "" {
-		return nil, nil
-	}
-
-	const bufferSize = 4096
-	dec := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(section), bufferSize)
-	var policies []*unstructured.Unstructured
-	for {
-		var raw any
-		err := dec.Decode(&raw)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		if raw == nil {
-			continue
-		}
-		switch v := raw.(type) {
-		case map[string]any:
-			u := &unstructured.Unstructured{}
-			u.SetUnstructuredContent(v)
-			policies = append(policies, u)
-		case []any:
-			if depth < maxYAMLArrayNesting && len(v) > 0 {
-				allStrings := true
-				for _, item := range v {
-					if _, ok := item.(string); !ok {
-						allStrings = false
-						break
-					}
-				}
-				if allStrings {
-					for _, item := range v {
-						sub, subErr := parseUnstructuredSectionDepth(item.(string), logger, depth+1)
-						if subErr != nil {
-							return nil, subErr
-						}
-						policies = append(policies, sub...)
-					}
-					continue
-				}
+		for i := range elements {
+			policy, err := deployer.GetUnstructured([]byte(elements[i]), logger)
+			if err != nil {
+				errorMsg := fmt.Sprintf("failed to get policy from Data %.100s", section)
+				logger.Error(err, errorMsg)
+				return nil, fmt.Errorf("%s: %w", errorMsg, err)
 			}
-			return parseUnstructuredFallback(section, logger)
-		default:
-			return parseUnstructuredFallback(section, logger)
+			policies = append(policies, policy...)
 		}
 	}
-	return policies, nil
-}
 
-func parseUnstructuredFallback(section string, logger logr.Logger) ([]*unstructured.Unstructured, error) {
-	elements, err := deployer.CustomSplit(section)
-	if err != nil {
-		return nil, err
-	}
-	var policies []*unstructured.Unstructured
-	for i := range elements {
-		policy, err := deployer.GetUnstructured([]byte(elements[i]), logger)
-		if err != nil {
-			return nil, err
-		}
-		policies = append(policies, policy...)
-	}
 	return policies, nil
 }
 

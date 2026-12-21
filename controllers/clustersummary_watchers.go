@@ -30,34 +30,24 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/restmapper"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
-	"github.com/projectsveltos/addon-controller/pkg/k8scache"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	libsveltosset "github.com/projectsveltos/libsveltos/lib/set"
 )
 
 var (
-	getManagerLock     = &sync.Mutex{}
-	managerInstance    *manager
-	watcherEnqueueMu   sync.RWMutex
-	watcherEnqueueFunc func(namespace, name string) bool
+	getManagerLock  = &sync.Mutex{}
+	managerInstance *manager
 )
-
-// SetWatcherEnqueueFunc registers an in-memory ClusterSummary enqueue callback used by
-// dynamic watchers to wake ClusterSummaryReconciler immediately without etcd annotation writes.
-// If the callback returns false (e.g. channel full), notifyConsumer falls back to durable
-// annotation updates so notifications are never lost.
-func SetWatcherEnqueueFunc(fn func(namespace, name string) bool) {
-	watcherEnqueueMu.Lock()
-	watcherEnqueueFunc = fn
-	watcherEnqueueMu.Unlock()
-}
 
 type manager struct {
 	log logr.Logger
@@ -113,20 +103,6 @@ func initializeManager(l logr.Logger, config *rest.Config, c client.Client) {
 			managerInstance.templateResourceRefsWatchedIgnoreStatus = make(map[corev1.ObjectReference]*libsveltosset.Set)
 		}
 	}
-}
-
-// StopAllWatchers stops all active dynamic GVK reflectors cleanly (called on manager shutdown).
-func StopAllWatchers() {
-	m := getManager()
-	if m == nil {
-		return
-	}
-	m.watchMu.Lock()
-	for gvk, cancel := range m.watchers {
-		cancel()
-		delete(m.watchers, gvk)
-	}
-	m.watchMu.Unlock()
 }
 
 // getManager returns the manager instance
@@ -319,9 +295,7 @@ func (m *manager) stopStaleWatchForTemplateResourceRef(ctx context.Context,
 	currentResources := make(map[corev1.ObjectReference]bool)
 	if !removeAll {
 		for i := range clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs {
-			// Copy by value so instantiating template Namespace/Name never mutates
-			// clusterSummary.Spec in place (which would trigger Spec patch ping-pong).
-			resource := clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs[i].Resource
+			resource := &clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs[i].Resource
 			var err error
 			resource.Namespace, err = getTemplateResourceNamespace(ctx, clusterSummary,
 				&clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs[i])
@@ -331,7 +305,7 @@ func (m *manager) stopStaleWatchForTemplateResourceRef(ctx context.Context,
 			resource.Name, _ = getTemplateResourceName(ctx, clusterSummary,
 				&clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs[i])
 
-			currentResources[resource] = true
+			currentResources[*resource] = true
 
 			gvk := schema.GroupVersionKind{
 				Kind:    resource.Kind,
@@ -401,10 +375,8 @@ func (m *manager) startWatcher(ctx context.Context, gvk *schema.GroupVersionKind
 		return err
 	}
 
-	// Derive the process-wide reflector context from context.Background() rather than
-	// the caller's ephemeral reconcile context so a single reconcile cancellation cannot
-	// kill the shared GVK watcher for all consumers. Stopped explicitly via m.watchers[*gvk].
-	watcherCtx, cancel := context.WithCancel(context.Background())
+	// cancel is stored in m.watchers and called when the watcher is stopped.
+	watcherCtx, cancel := context.WithCancel(ctx)
 	m.watchers[*gvk] = cancel
 
 	// Nothing here ever reads a resource back out of this watcher: react() below only needs
@@ -426,12 +398,19 @@ func (m *manager) startWatcher(ctx context.Context, gvk *schema.GroupVersionKind
 // getListerWatcher returns a cache.ListerWatcher scoped to gvk's resource, cluster-wide -
 // matching the scope the previous SharedIndexInformer-based watcher used.
 func (m *manager) getListerWatcher(gvk *schema.GroupVersionKind) (cache.ListerWatcher, error) {
-	entry, err := k8scache.Default().Get(m.config)
+	d, err := dynamic.NewForConfig(m.config)
 	if err != nil {
 		return nil, err
 	}
 
-	mapping, err := entry.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	dc := discovery.NewDiscoveryClientForConfigOrDie(m.config)
+	groupResources, err := restmapper.GetAPIGroupResources(dc)
+	if err != nil {
+		return nil, err
+	}
+	mapper := restmapper.NewDiscoveryRESTMapper(groupResources)
+
+	mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 	if err != nil {
 		// getListerWatcher is only called after verifying resource is installed.
 		return nil, err
@@ -443,11 +422,7 @@ func (m *manager) getListerWatcher(gvk *schema.GroupVersionKind) (cache.ListerWa
 		Resource: mapping.Resource.Resource,
 	}
 
-	dyn := entry.WatchDynamic
-	if dyn == nil {
-		dyn = entry.Dynamic
-	}
-	resourceClient := dyn.Resource(resourceId)
+	resourceClient := d.Resource(resourceId)
 
 	return &cache.ListWatch{
 		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
@@ -459,30 +434,25 @@ func (m *manager) getListerWatcher(gvk *schema.GroupVersionKind) (cache.ListerWa
 	}, nil
 }
 
-// discardingStore implements cache.ReflectorStore for use with a cache.Reflector without
-// retaining full copies of watched objects. It tracks only each object's last-seen
-// Generation and ResourceVersion so:
-//   - Initial list sync seeds known state without firing a startup storm.
-//   - Subsequent relists (e.g. after 410 Gone or apiserver restart) diff added, updated
-//     (including ConfigMap/Secret data changes where Generation stays 0), and deleted
-//     objects, and prune removed keys so memory stays bounded.
-type discardingStoreEntry struct {
-	generation      int64
-	resourceVersion string
-}
-
+// discardingStore implements cache.ReflectorStore for use with a cache.Reflector, but never
+// retains a full copy of any object: every Add/Update/Delete - including the ones replayed
+// from the initial List - is forwarded straight to the handler and then dropped. The only
+// state kept is, per watched object, its last-seen Generation (a single int64, not the whole
+// object): templateResourceRefsWatchedIgnoreStatus consumers only care whether Spec/Metadata
+// changed (a Generation bump), not status-only updates, and a Reflector's ReflectorStore.Update
+// is only ever given the new object, never the old one - so that one comparison is the one
+// piece of state this store can't discard.
 type discardingStore struct {
 	handler func(oldGeneration *int64, newObj client.Object)
 
 	mu          sync.Mutex
-	initialized bool
-	entries     map[corev1.ObjectReference]discardingStoreEntry
+	generations map[corev1.ObjectReference]int64
 }
 
 func newDiscardingStore(handler func(oldGeneration *int64, newObj client.Object)) *discardingStore {
 	return &discardingStore{
-		handler: handler,
-		entries: make(map[corev1.ObjectReference]discardingStoreEntry),
+		handler:     handler,
+		generations: make(map[corev1.ObjectReference]int64),
 	}
 }
 
@@ -508,10 +478,7 @@ func (s *discardingStore) Add(obj interface{}) error {
 	}
 
 	s.mu.Lock()
-	s.entries[ref] = discardingStoreEntry{
-		generation:      o.GetGeneration(),
-		resourceVersion: o.GetResourceVersion(),
-	}
+	s.generations[ref] = o.GetGeneration()
 	s.mu.Unlock()
 
 	s.handler(nil, o)
@@ -525,16 +492,12 @@ func (s *discardingStore) Update(obj interface{}) error {
 	}
 
 	s.mu.Lock()
-	prev, known := s.entries[ref]
-	s.entries[ref] = discardingStoreEntry{
-		generation:      o.GetGeneration(),
-		resourceVersion: o.GetResourceVersion(),
-	}
+	oldGeneration, known := s.generations[ref]
+	s.generations[ref] = o.GetGeneration()
 	s.mu.Unlock()
 
 	if known {
-		oldGen := prev.generation
-		s.handler(&oldGen, o)
+		s.handler(&oldGeneration, o)
 	} else {
 		s.handler(nil, o)
 	}
@@ -548,74 +511,20 @@ func (s *discardingStore) Delete(obj interface{}) error {
 	}
 
 	s.mu.Lock()
-	delete(s.entries, ref)
+	delete(s.generations, ref)
 	s.mu.Unlock()
 
 	s.handler(nil, o)
 	return nil
 }
 
-// Replace is invoked by the Reflector on initial list and after watch relists (e.g. 410 Gone).
-// On the first call, it seeds known state without firing a startup storm. On subsequent relists,
-// it diffs adds, RV-changed updates, and deletions (pruning absent keys) and invokes s.handler.
+// Replace is invoked by the Reflector after each (re)list, once per listed object. Those are
+// treated the same way an informer's initial sync would: as Add events.
 func (s *discardingStore) Replace(list []interface{}, _ string) error {
-	type notification struct {
-		oldGen *int64
-		obj    client.Object
-	}
-
-	s.mu.Lock()
-	if !s.initialized {
-		for i := range list {
-			if ref, o, ok := refForObject(list[i]); ok {
-				s.entries[ref] = discardingStoreEntry{
-					generation:      o.GetGeneration(),
-					resourceVersion: o.GetResourceVersion(),
-				}
-			}
-		}
-		s.initialized = true
-		s.mu.Unlock()
-		return nil
-	}
-
-	next := make(map[corev1.ObjectReference]discardingStoreEntry, len(list))
-	var notify []notification
 	for i := range list {
-		ref, o, ok := refForObject(list[i])
-		if !ok {
-			continue
+		if err := s.Add(list[i]); err != nil {
+			return err
 		}
-		cur := discardingStoreEntry{
-			generation:      o.GetGeneration(),
-			resourceVersion: o.GetResourceVersion(),
-		}
-		next[ref] = cur
-		prev, existed := s.entries[ref]
-		if !existed {
-			notify = append(notify, notification{oldGen: nil, obj: o})
-		} else if prev.resourceVersion != cur.resourceVersion {
-			oldGen := prev.generation
-			notify = append(notify, notification{oldGen: &oldGen, obj: o})
-		}
-	}
-	// Synthesize Delete notifications for any objects removed during the watch gap.
-	for ref := range s.entries {
-		if _, stillPresent := next[ref]; stillPresent {
-			continue
-		}
-		deleted := &unstructured.Unstructured{}
-		deleted.SetAPIVersion(ref.APIVersion)
-		deleted.SetKind(ref.Kind)
-		deleted.SetNamespace(ref.Namespace)
-		deleted.SetName(ref.Name)
-		notify = append(notify, notification{oldGen: nil, obj: deleted})
-	}
-	s.entries = next
-	s.mu.Unlock()
-
-	for i := range notify {
-		s.handler(notify[i].oldGen, notify[i].obj)
 	}
 	return nil
 }
@@ -646,6 +555,9 @@ func (s *discardingStore) GetByKey(key string) (item interface{}, exists bool, e
 // templateResourceRefsWatchedIgnoreStatus consumers should be notified of what would otherwise
 // be a status-only change.
 func (m *manager) react(oldGeneration *int64, newObj client.Object, logger logr.Logger) {
+	m.watchMu.RLock()
+	defer m.watchMu.RUnlock()
+
 	ref := corev1.ObjectReference{
 		Kind:       newObj.GetObjectKind().GroupVersionKind().Kind,
 		APIVersion: newObj.GetObjectKind().GroupVersionKind().GroupVersion().String(),
@@ -655,59 +567,51 @@ func (m *manager) react(oldGeneration *int64, newObj client.Object, logger logr.
 
 	logger = logger.WithValues("resource", fmt.Sprintf("%s/%s", ref.Namespace, ref.Name))
 
-	// Snapshot consumers under watchMu.RLock(), then release the lock BEFORE notifying
-	// consumers so network I/O or requeues never stall other watchers.
-	var toNotify []corev1.ObjectReference
-	m.watchMu.RLock()
+	// finds all ClusterSummary objects that want to be informed about updates to this specific resource.
+	// It takes into account registrations made through KustomizationRefs
 	if v, ok := m.mgmtResourcesWatchedKustomizeRef[ref]; ok {
-		toNotify = append(toNotify, v.Items()...)
+		m.notify(v, logger)
 	}
+
+	// finds all ClusterSummary objects that want to be informed about updates to this specific resource.
+	// It takes into account registrations made through PolicyRefs
 	if v, ok := m.mgmtResourcesWatchedPolicyRef[ref]; ok {
-		toNotify = append(toNotify, v.Items()...)
+		m.notify(v, logger)
 	}
+
+	// finds all ClusterSummary objects that want to be informed about updates to this specific resource.
+	// It takes into account registrations made through TemplateResourceRefs.
+	// Consumers interested in ALL changes
 	if v, ok := m.templateResourceRefsWatched[ref]; ok {
-		toNotify = append(toNotify, v.Items()...)
+		m.notify(v, logger)
 	}
+
+	// finds all ClusterSummary objects that want to be informed about updates to this specific resource.
+	// It takes into account registrations made through TemplateResourceRefs.
+	// Consumers ignoring Status changes
 	if v, ok := m.templateResourceRefsWatchedIgnoreStatus[ref]; ok {
+		// - Or the Generation has increased (Spec/Metadata change)
 		if oldGeneration == nil || *oldGeneration != newObj.GetGeneration() {
-			toNotify = append(toNotify, v.Items()...)
+			m.notify(v, logger)
 		} else {
 			logger.V(logs.LogDebug).Info("skipping notification: only status changed")
 		}
 	}
-	m.watchMu.RUnlock()
+}
 
-	if len(toNotify) == 0 {
-		return
-	}
-
-	seen := make(map[types.NamespacedName]struct{}, len(toNotify))
-	for i := range toNotify {
-		nn := types.NamespacedName{Namespace: toNotify[i].Namespace, Name: toNotify[i].Name}
-		if _, dup := seen[nn]; dup {
-			continue
-		}
-		seen[nn] = struct{}{}
+func (m *manager) notify(consumers *libsveltosset.Set, logger logr.Logger) {
+	requestors := consumers.Items()
+	for i := range requestors {
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("got change notification. Notifying %s/%s",
-			toNotify[i].Namespace, toNotify[i].Name))
-		m.notifyConsumer(&toNotify[i])
+			requestors[i].Namespace, requestors[i].Name))
+		m.notifyConsumer(&requestors[i])
 	}
 }
 
 func (m *manager) notifyConsumer(consumer *corev1.ObjectReference) {
-	watcherEnqueueMu.RLock()
-	enqueue := watcherEnqueueFunc
-	watcherEnqueueMu.RUnlock()
-	if enqueue != nil && enqueue(consumer.Namespace, consumer.Name) {
-		return
-	}
-
-	notifyCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		currentRequestor := &configv1beta1.ClusterSummary{}
-		err := m.Get(notifyCtx,
+		err := m.Get(context.TODO(),
 			types.NamespacedName{Namespace: consumer.Namespace, Name: consumer.Name},
 			currentRequestor)
 		if err != nil {
@@ -722,7 +626,7 @@ func (m *manager) notifyConsumer(consumer *corev1.ObjectReference) {
 			currentRequestor.Annotations = map[string]string{}
 		}
 		currentRequestor.Annotations[retriggerAnnotation] = time.Now().UTC().Format(time.RFC3339Nano)
-		return m.Update(notifyCtx, currentRequestor)
+		return m.Update(context.TODO(), currentRequestor)
 	})
 	if err != nil {
 		// TODO: if this fails, there is no way to reconcile the ClusterSummary
@@ -806,7 +710,7 @@ func (m *manager) setGVKMapEntryForFeatureID(gvk schema.GroupVersionKind, fID li
 		if currentSet.Len() != 0 {
 			m.requestorForMgmtResourcesPolicyRef[gvk] = currentSet
 		} else {
-			delete(m.requestorForMgmtResourcesPolicyRef, gvk)
+			delete(m.requestorForMgmtResourcesKustomizeRef, gvk)
 		}
 	case libsveltosv1beta1.FeatureHelm:
 		// No resources can be deployed in the management cluster because of helm

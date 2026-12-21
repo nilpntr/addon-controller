@@ -17,8 +17,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"sort"
-	"strings"
 
 	"github.com/go-logr/logr"
 	lua "github.com/yuin/gopher-lua"
@@ -26,12 +24,9 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/projectsveltos/addon-controller/pkg/luapool"
-	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	sveltoslua "github.com/projectsveltos/libsveltos/lib/lua"
-	"go.opentelemetry.io/otel/attribute"
 )
 
 type luaResult struct {
@@ -41,64 +36,60 @@ type luaResult struct {
 
 func instantiateWithLuaScript(ctx context.Context, config *rest.Config, c client.Client,
 	clusterType libsveltosv1beta1.ClusterType, clusterNamespace, clusterName, script string,
-	mgmtResources map[string]*unstructured.Unstructured, logger logr.Logger) (res string, retErr error) {
-	ctx, span := sveltosotel.StartSpan(ctx, "lua.instantiate",
-		attribute.Int("lua.script_len", len(script)))
-	defer func() { sveltosotel.EndSpan(span, retErr) }()
+	mgmtResources map[string]*unstructured.Unstructured, logger logr.Logger) (string, error) {
 
 	if script == "" {
 		return "", nil
 	}
 
-	var luaCode string
+	luaCode := ""
+
 	if luaConfigMap := getLuaConfigMap(); luaConfigMap != "" {
 		configMap, err := collectLuaConfigMap(ctx)
 		if err != nil {
 			return "", err
 		}
-		var sb strings.Builder
-		keys := make([]string, 0, len(configMap.Data))
+
 		for k := range configMap.Data {
-			keys = append(keys, k)
+			luaCode += configMap.Data[k]
+			luaCode += "\n"
 		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			sb.WriteString(configMap.Data[k])
-			sb.WriteByte('\n')
-		}
-		sb.WriteString(script)
-		luaCode = sb.String()
-	} else {
-		luaCode = script
 	}
 
-	proto, err := luapool.Compile(luaCode)
+	luaCode += script
+
+	objects, err := fetchClusterObjects(ctx, config, c, clusterNamespace, clusterName, clusterType, logger)
 	if err != nil {
-		logger.V(logs.LogInfo).Info(fmt.Sprintf("compile lua failed: %v", err))
 		return "", err
 	}
 
-	luaOpts := lua.Options{
+	if mgmtResources != nil {
+		objects.MgmtResources = make(map[string]map[string]interface{})
+		for k := range mgmtResources {
+			logger.V(logs.LogDebug).Info(fmt.Sprintf("using mgmt resource %s %s/%s with identifier %s",
+				mgmtResources[k].GetKind(), mgmtResources[k].GetNamespace(), mgmtResources[k].GetName(), k))
+			objects.MgmtResources[k] = mgmtResources[k].UnstructuredContent()
+		}
+	}
+
+	// Create a new Lua state
+	l := sveltoslua.NewSandboxedState(lua.Options{
 		CallStackSize: getLuaCallStackSize(),
 		RegistrySize:  getLuaRegistrySize(),
-	}
-	l, cancelLua := luapool.AcquireWithContext(ctx, luaOpts)
-	defer func() {
-		luapool.Release(l, luaOpts, true)
-		cancelLua()
-	}()
+	})
+	defer l.Close()
 
-	if err := luapool.LoadProto(l, proto); err != nil {
+	sveltoslua.LoadModulesAndRegisterMethods(l)
+
+	// Load the Lua code
+	if err := l.DoString(luaCode); err != nil {
 		logger.V(logs.LogInfo).Info(fmt.Sprintf("doString failed: %v", err))
 		return "", err
 	}
 
 	argTable := l.NewTable()
-	for key, resource := range mgmtResources {
-		if resource == nil {
-			continue
-		}
-		lValue := sveltoslua.MapToTable(resource.UnstructuredContent())
+	for key, resource := range objects.MgmtResources {
+		lValue := sveltoslua.MapToTable(resource)
 		argTable.RawSetString(key, lValue)
 	}
 
@@ -120,16 +111,6 @@ func instantiateWithLuaScript(ctx context.Context, config *rest.Config, c client
 		return "", fmt.Errorf("%s", sveltoslua.LuaTableError)
 	}
 
-	// Fast path: read "resources" field directly from Lua table without JSON round-trip.
-	resVal := tbl.RawGetString("resources")
-	switch v := resVal.(type) {
-	case lua.LString:
-		return string(v), nil
-	case *lua.LNilType:
-		return "", nil
-	}
-
-	// Fallback for unusual return types to preserve exact error behavior.
 	goResult := sveltoslua.ToGoValue(tbl)
 	resultJson, err := json.Marshal(goResult)
 	if err != nil {

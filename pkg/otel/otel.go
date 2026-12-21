@@ -17,16 +17,11 @@ limitations under the License.
 package otel
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
-	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -63,7 +58,6 @@ type Config struct {
 	ServiceVersion string
 	OTLPEndpoint   string
 	OTLPInsecure   bool
-	TraceFile      string
 	SampleRatio    float64
 }
 
@@ -145,9 +139,9 @@ func EndSpan(span trace.Span, err error) {
 var noopSpan = trace.SpanFromContext(context.Background())
 
 // Init initializes the global OpenTelemetry TracerProvider.
-// If neither OTLPEndpoint nor TraceFile is set, tracing remains disabled (zero overhead).
+// If OTLPEndpoint is empty, tracing remains disabled (zero overhead).
 func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) {
-	if cfg.OTLPEndpoint == "" && cfg.TraceFile == "" {
+	if cfg.OTLPEndpoint == "" {
 		tracingEnabled.Store(false)
 		globalTracer.Store(&tracerHolder{t: noop.NewTracerProvider().Tracer(tracerName)})
 		return func(context.Context) error { return nil }, nil
@@ -170,56 +164,37 @@ func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) 
 		return nil, fmt.Errorf("create otel resource: %w", err)
 	}
 
-	opts := []sdktrace.TracerProviderOption{
-		sdktrace.WithResource(res),
-		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(cfg.SampleRatio))),
+	grpcOpts := []otlptracegrpc.Option{
+		otlptracegrpc.WithTimeout(5 * time.Second),
+		otlptracegrpc.WithCompressor("gzip"),
+	}
+	lowerEndpoint := strings.ToLower(cfg.OTLPEndpoint)
+	if strings.HasPrefix(lowerEndpoint, "http://") || strings.HasPrefix(lowerEndpoint, "https://") {
+		grpcOpts = append(grpcOpts, otlptracegrpc.WithEndpointURL(cfg.OTLPEndpoint))
+		if strings.HasPrefix(lowerEndpoint, "http://") || cfg.OTLPInsecure {
+			grpcOpts = append(grpcOpts, otlptracegrpc.WithInsecure())
+		}
+	} else {
+		grpcOpts = append(grpcOpts, otlptracegrpc.WithEndpoint(cfg.OTLPEndpoint))
+		if cfg.OTLPInsecure {
+			grpcOpts = append(grpcOpts, otlptracegrpc.WithInsecure())
+		}
+	}
+	exp, expErr := otlptracegrpc.New(ctx, grpcOpts...)
+	if expErr != nil {
+		return nil, fmt.Errorf("create otlp trace exporter: %w", expErr)
 	}
 
-	var closers []func() error
-
-	if cfg.OTLPEndpoint != "" {
-		grpcOpts := []otlptracegrpc.Option{
-			otlptracegrpc.WithTimeout(5 * time.Second),
-			otlptracegrpc.WithCompressor("gzip"),
-		}
-		lowerEndpoint := strings.ToLower(cfg.OTLPEndpoint)
-		if strings.HasPrefix(lowerEndpoint, "http://") || strings.HasPrefix(lowerEndpoint, "https://") {
-			grpcOpts = append(grpcOpts, otlptracegrpc.WithEndpointURL(cfg.OTLPEndpoint))
-			if strings.HasPrefix(lowerEndpoint, "http://") || cfg.OTLPInsecure {
-				grpcOpts = append(grpcOpts, otlptracegrpc.WithInsecure())
-			}
-		} else {
-			grpcOpts = append(grpcOpts, otlptracegrpc.WithEndpoint(cfg.OTLPEndpoint))
-			if cfg.OTLPInsecure {
-				grpcOpts = append(grpcOpts, otlptracegrpc.WithInsecure())
-			}
-		}
-		exp, expErr := otlptracegrpc.New(ctx, grpcOpts...)
-		if expErr != nil {
-			return nil, fmt.Errorf("create otlp trace exporter: %w", expErr)
-		}
-		opts = append(opts, sdktrace.WithBatcher(exp,
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithResource(res),
+		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(cfg.SampleRatio))),
+		sdktrace.WithBatcher(exp,
 			sdktrace.WithBatchTimeout(500*time.Millisecond),
 			sdktrace.WithExportTimeout(5*time.Second),
 			sdktrace.WithMaxExportBatchSize(2048),
 			sdktrace.WithMaxQueueSize(32768),
-		))
-	}
-
-	if cfg.TraceFile != "" {
-		fileExp, fileErr := NewFileSpanExporter(cfg.TraceFile)
-		if fileErr != nil {
-			return nil, fmt.Errorf("create file trace exporter: %w", fileErr)
-		}
-		closers = append(closers, fileExp.Close)
-		opts = append(opts, sdktrace.WithBatcher(fileExp,
-			sdktrace.WithBatchTimeout(200*time.Millisecond),
-			sdktrace.WithMaxExportBatchSize(4096),
-			sdktrace.WithMaxQueueSize(65536),
-		))
-	}
-
-	tp := sdktrace.NewTracerProvider(opts...)
+		),
+	)
 	otel.SetTracerProvider(tp)
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{},
@@ -232,110 +207,9 @@ func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) 
 	shutdown := func(shutdownCtx context.Context) error {
 		tracingEnabled.Store(false)
 		globalTracer.Store(&tracerHolder{t: noop.NewTracerProvider().Tracer(tracerName)})
-		err := tp.Shutdown(shutdownCtx)
-		for _, c := range closers {
-			if cerr := c(); cerr != nil && err == nil {
-				err = cerr
-			}
-		}
-		return err
+		return tp.Shutdown(shutdownCtx)
 	}
 	return shutdown, nil
-}
-
-// SpanRecord is the compact JSON representation written by FileSpanExporter.
-type SpanRecord struct {
-	TraceID           string         `json:"traceId"`
-	SpanID            string         `json:"spanId"`
-	ParentSpanID      string         `json:"parentSpanId,omitempty"`
-	Name              string         `json:"name"`
-	StartTimeUnixNano int64          `json:"startTimeUnixNano"`
-	EndTimeUnixNano   int64          `json:"endTimeUnixNano"`
-	DurationMs        float64        `json:"durationMs"`
-	Status            string         `json:"status"`
-	Error             string         `json:"error,omitempty"`
-	Attributes        map[string]any `json:"attributes,omitempty"`
-}
-
-// FileSpanExporter writes finished spans as NDJSON lines to a local file for
-// deterministic benchmarking and trace waterfall analysis.
-type FileSpanExporter struct {
-	mu     sync.Mutex
-	file   *os.File
-	writer *bufio.Writer
-	closed bool
-}
-
-// NewFileSpanExporter creates or truncates path for NDJSON span output,
-// refusing to follow symlinks (O_NOFOLLOW) and using 0600 permissions.
-func NewFileSpanExporter(path string) (*FileSpanExporter, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	return &FileSpanExporter{
-		file:   f,
-		writer: bufio.NewWriterSize(f, 256*1024),
-	}, nil
-}
-
-// ExportSpans encodes spans as NDJSON lines and flushes the buffer.
-func (e *FileSpanExporter) ExportSpans(_ context.Context, spans []sdktrace.ReadOnlySpan) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closed {
-		return nil
-	}
-
-	enc := json.NewEncoder(e.writer)
-	for _, s := range spans {
-		rec := SpanRecord{
-			TraceID:           s.SpanContext().TraceID().String(),
-			SpanID:            s.SpanContext().SpanID().String(),
-			Name:              s.Name(),
-			StartTimeUnixNano: s.StartTime().UnixNano(),
-			EndTimeUnixNano:   s.EndTime().UnixNano(),
-			DurationMs:        float64(s.EndTime().Sub(s.StartTime()).Nanoseconds()) / 1e6,
-			Status:            s.Status().Code.String(),
-		}
-		if s.Parent().IsValid() {
-			rec.ParentSpanID = s.Parent().SpanID().String()
-		}
-		if s.Status().Code == codes.Error && s.Status().Description != "" {
-			rec.Error = s.Status().Description
-		}
-		if attrs := s.Attributes(); len(attrs) > 0 {
-			rec.Attributes = make(map[string]any, len(attrs))
-			for _, kv := range attrs {
-				rec.Attributes[string(kv.Key)] = kv.Value.AsInterface()
-			}
-		}
-		if err := enc.Encode(rec); err != nil {
-			return err
-		}
-	}
-	return e.writer.Flush()
-}
-
-// Shutdown flushes and closes the underlying trace file.
-func (e *FileSpanExporter) Shutdown(_ context.Context) error {
-	return e.Close()
-}
-
-// Close flushes and closes the file.
-func (e *FileSpanExporter) Close() error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closed {
-		return nil
-	}
-	e.closed = true
-	flushErr := e.writer.Flush()
-	closeErr := e.file.Close()
-	if flushErr != nil {
-		return flushErr
-	}
-	return closeErr
 }
 
 // WrapTransport wraps an http.RoundTripper to emit lightweight OpenTelemetry spans

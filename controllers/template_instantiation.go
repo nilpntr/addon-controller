@@ -15,9 +15,7 @@ package controllers
 
 import (
 	"bytes"
-	"container/list"
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"reflect"
 	"strings"
@@ -216,29 +214,11 @@ func instantiateGenericField(ctx context.Context, config *rest.Config, c client.
 	return result, nil
 }
 
-const (
-	maxCachedTemplates   = 1024
-	maxCacheableTemplate = 256 * 1024
-)
-
-type tmplLRUEntry struct {
-	key  tmplCacheKey
-	tmpl *template.Template
-}
-
 var (
-	baseFuncMapOnce   sync.Once
-	baseTextFuncMap   template.FuncMap
-	baseHTMLFuncMap   template.FuncMap
-	tmplCacheMu       sync.Mutex
-	compiledTmplCache = make(map[tmplCacheKey]*list.Element)
-	compiledTmplLRU   = list.New()
+	baseFuncMapOnce sync.Once
+	baseTextFuncMap template.FuncMap
+	baseHTMLFuncMap template.FuncMap
 )
-
-type tmplCacheKey struct {
-	textMode bool
-	bodyHash [32]byte
-}
 
 func getBaseFuncMap(textMode bool) template.FuncMap {
 	baseFuncMapOnce.Do(func() {
@@ -249,81 +229,6 @@ func getBaseFuncMap(textMode bool) template.FuncMap {
 		return baseTextFuncMap
 	}
 	return baseHTMLFuncMap
-}
-
-func usesMgmtResourceFunc(body string) bool {
-	return strings.Contains(body, "getResource") ||
-		strings.Contains(body, "copy") ||
-		strings.Contains(body, "getField") ||
-		strings.Contains(body, "removeField") ||
-		strings.Contains(body, "setField") ||
-		strings.Contains(body, "chainRemoveField") ||
-		strings.Contains(body, "chainSetField")
-}
-
-// staticStubFuncs provides placeholder signatures for the 7 MgmtResources functions so
-// parsed ASTs can be cached once and cloned/rebound cheaply per invocation when needed.
-var staticStubFuncs = template.FuncMap{
-	"getResource":      func(string) map[string]interface{} { return nil },
-	"copy":             func(string) string { return "" },
-	"getField":         func(string, string) interface{} { return "" },
-	"removeField":      func(string, string) string { return "" },
-	"setField":         func(string, string, any) string { return "" },
-	"chainRemoveField": func(map[string]interface{}, string) map[string]interface{} { return nil },
-	"chainSetField":    func(map[string]interface{}, string, any) map[string]interface{} { return nil },
-}
-
-func getCompiledTemplate(_ string, textMode bool, body string) (*template.Template, error) {
-	// Always parse with a constant template name so the first caller's cluster namespace/name
-	// is never baked into cached parse metadata and surfaced in another tenant's errors.
-	const canonicalName = "sveltos-template"
-	if len(body) > maxCacheableTemplate {
-		return template.New(canonicalName).
-			Option("missingkey=error").
-			Funcs(getBaseFuncMap(textMode)).
-			Funcs(staticStubFuncs).
-			Parse(body)
-	}
-
-	key := tmplCacheKey{textMode: textMode, bodyHash: sha256.Sum256([]byte(body))}
-	tmplCacheMu.Lock()
-	if elem, ok := compiledTmplCache[key]; ok {
-		compiledTmplLRU.MoveToFront(elem)
-		t := elem.Value.(*tmplLRUEntry).tmpl
-		tmplCacheMu.Unlock()
-		return t, nil
-	}
-	tmplCacheMu.Unlock()
-
-	base := getBaseFuncMap(textMode)
-	t, err := template.New(canonicalName).
-		Option("missingkey=error").
-		Funcs(base).
-		Funcs(staticStubFuncs).
-		Parse(body)
-	if err != nil {
-		return nil, err
-	}
-
-	tmplCacheMu.Lock()
-	if elem, ok := compiledTmplCache[key]; ok {
-		compiledTmplLRU.MoveToFront(elem)
-		t = elem.Value.(*tmplLRUEntry).tmpl
-		tmplCacheMu.Unlock()
-		return t, nil
-	}
-	for compiledTmplLRU.Len() >= maxCachedTemplates {
-		oldest := compiledTmplLRU.Back()
-		if oldest == nil {
-			break
-		}
-		compiledTmplLRU.Remove(oldest)
-		delete(compiledTmplCache, oldest.Value.(*tmplLRUEntry).key)
-	}
-	elem := compiledTmplLRU.PushFront(&tmplLRUEntry{key: key, tmpl: t})
-	compiledTmplCache[key] = elem
-	tmplCacheMu.Unlock()
-	return t, nil
 }
 
 // instantiateStructFields walks exported settable fields directly and only runs the
@@ -499,106 +404,102 @@ func instantiateTemplateValues(ctx context.Context, config *rest.Config, c clien
 
 	textMode := funcmap.HasTextTemplateAnnotation(clusterSummary.Annotations)
 	templateName := getTemplateName(clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, requestorName)
-	cachedTmpl, err := getCompiledTemplate(templateName, textMode, values)
-	if err != nil {
-		return "", err
+	localFuncs := template.FuncMap{
+		"getResource": func(id string) map[string]interface{} {
+			u, ok := objects.MgmtResources[id]
+			if !ok {
+				logger.V(logs.LogInfo).Info(fmt.Sprintf("resource %s does not exist", id))
+				return nil
+			}
+			uObject := resetFields(u)
+			return uObject.Object
+		},
+		"copy": func(id string) string {
+			u, ok := objects.MgmtResources[id]
+			if !ok {
+				logger.V(logs.LogInfo).Info(fmt.Sprintf("resource %s does not exist", id))
+				return ""
+			}
+			uObject := resetFields(u)
+			data, err := yaml.Marshal(uObject.UnstructuredContent())
+			if err != nil {
+				logger.V(logs.LogInfo).Info(fmt.Sprintf("failed with err %v", err))
+				return ""
+			}
+			return strings.TrimSuffix(string(data), "\n")
+		},
+		"getField": func(id string, fields string) interface{} {
+			u, ok := objects.MgmtResources[id]
+			if !ok {
+				logger.V(logs.LogInfo).Info(fmt.Sprintf("resource %s does not exist", id))
+				return ""
+			}
+			v, isPresent, err := unstructured.NestedFieldCopy(u, strings.Split(fields, ".")...)
+			if err != nil {
+				logger.V(logs.LogInfo).Info(fmt.Sprintf("failed with err %v", err))
+				return ""
+			}
+			if !isPresent {
+				logger.V(logs.LogInfo).Info(fmt.Sprintf("field %s does not exist", fields))
+				return ""
+			}
+			return v
+		},
+		"removeField": func(id, fields string) string {
+			u, ok := objects.MgmtResources[id]
+			if !ok {
+				logger.V(logs.LogInfo).Info(fmt.Sprintf("resource %s does not exist", id))
+				return ""
+			}
+			unstructured.RemoveNestedField(u, strings.Split(fields, ".")...)
+			uObject := resetFields(u)
+			data, err := yaml.Marshal(uObject.UnstructuredContent())
+			if err != nil {
+				logger.V(logs.LogInfo).Info(fmt.Sprintf("failed with err %v", err))
+				return ""
+			}
+			return strings.TrimSuffix(string(data), "\n")
+		},
+		"setField": func(id, fields string, value any) string {
+			u, ok := objects.MgmtResources[id]
+			if !ok {
+				logger.V(logs.LogInfo).Info(fmt.Sprintf("resource %s does not exist", id))
+				return ""
+			}
+			err := unstructured.SetNestedField(u, value, strings.Split(fields, ".")...)
+			if err != nil {
+				logger.V(logs.LogInfo).Info(fmt.Sprintf("failed with err %v", err))
+				return ""
+			}
+			uObject := resetFields(u)
+			data, err := yaml.Marshal(uObject.UnstructuredContent())
+			if err != nil {
+				logger.V(logs.LogInfo).Info(fmt.Sprintf("failed with err %v", err))
+				return ""
+			}
+			return strings.TrimSuffix(string(data), "\n")
+		},
+		"chainRemoveField": func(u map[string]interface{}, fields string) map[string]interface{} {
+			unstructured.RemoveNestedField(u, strings.Split(fields, ".")...)
+			return u
+		},
+		"chainSetField": func(u map[string]interface{}, fields string, value any) map[string]interface{} {
+			err := unstructured.SetNestedField(u, value, strings.Split(fields, ".")...)
+			if err != nil {
+				logger.V(logs.LogInfo).Info(fmt.Sprintf("failed with err %v", err))
+				return nil
+			}
+			return u
+		},
 	}
 
-	execTmpl := cachedTmpl
-	if usesMgmtResourceFunc(values) {
-		cloned, cloneErr := cachedTmpl.Clone()
-		if cloneErr != nil {
-			return "", cloneErr
-		}
-		localFuncs := template.FuncMap{
-			"getResource": func(id string) map[string]interface{} {
-				u, ok := objects.MgmtResources[id]
-				if !ok {
-					logger.V(logs.LogInfo).Info(fmt.Sprintf("resource %s does not exist", id))
-					return nil
-				}
-				uObject := resetFields(u)
-				return uObject.Object
-			},
-			"copy": func(id string) string {
-				u, ok := objects.MgmtResources[id]
-				if !ok {
-					logger.V(logs.LogInfo).Info(fmt.Sprintf("resource %s does not exist", id))
-					return ""
-				}
-				uObject := resetFields(u)
-				data, err := yaml.Marshal(uObject.UnstructuredContent())
-				if err != nil {
-					logger.V(logs.LogInfo).Info(fmt.Sprintf("failed with err %v", err))
-					return ""
-				}
-				return strings.TrimSuffix(string(data), "\n")
-			},
-			"getField": func(id string, fields string) interface{} {
-				u, ok := objects.MgmtResources[id]
-				if !ok {
-					logger.V(logs.LogInfo).Info(fmt.Sprintf("resource %s does not exist", id))
-					return ""
-				}
-				v, isPresent, err := unstructured.NestedFieldCopy(u, strings.Split(fields, ".")...)
-				if err != nil {
-					logger.V(logs.LogInfo).Info(fmt.Sprintf("failed with err %v", err))
-					return ""
-				}
-				if !isPresent {
-					logger.V(logs.LogInfo).Info(fmt.Sprintf("field %s does not exist", fields))
-					return ""
-				}
-				return v
-			},
-			"removeField": func(id, fields string) string {
-				u, ok := objects.MgmtResources[id]
-				if !ok {
-					logger.V(logs.LogInfo).Info(fmt.Sprintf("resource %s does not exist", id))
-					return ""
-				}
-				unstructured.RemoveNestedField(u, strings.Split(fields, ".")...)
-				uObject := resetFields(u)
-				data, err := yaml.Marshal(uObject.UnstructuredContent())
-				if err != nil {
-					logger.V(logs.LogInfo).Info(fmt.Sprintf("failed with err %v", err))
-					return ""
-				}
-				return strings.TrimSuffix(string(data), "\n")
-			},
-			"setField": func(id, fields string, value any) string {
-				u, ok := objects.MgmtResources[id]
-				if !ok {
-					logger.V(logs.LogInfo).Info(fmt.Sprintf("resource %s does not exist", id))
-					return ""
-				}
-				err := unstructured.SetNestedField(u, value, strings.Split(fields, ".")...)
-				if err != nil {
-					logger.V(logs.LogInfo).Info(fmt.Sprintf("failed with err %v", err))
-					return ""
-				}
-				uObject := resetFields(u)
-				data, err := yaml.Marshal(uObject.UnstructuredContent())
-				if err != nil {
-					logger.V(logs.LogInfo).Info(fmt.Sprintf("failed with err %v", err))
-					return ""
-				}
-				return strings.TrimSuffix(string(data), "\n")
-			},
-			"chainRemoveField": func(u map[string]interface{}, fields string) map[string]interface{} {
-				unstructured.RemoveNestedField(u, strings.Split(fields, ".")...)
-				return u
-			},
-			"chainSetField": func(u map[string]interface{}, fields string, value any) map[string]interface{} {
-				err := unstructured.SetNestedField(u, value, strings.Split(fields, ".")...)
-				if err != nil {
-					logger.V(logs.LogInfo).Info(fmt.Sprintf("failed with err %v", err))
-					return nil
-				}
-				return u
-			},
-		}
-		execTmpl = cloned.Funcs(localFuncs)
+	execTmpl, err := template.New(templateName).
+		Option("missingkey=error").
+		Funcs(getBaseFuncMap(textMode)).
+		Funcs(localFuncs).
+		Parse(values)
+	if err != nil {
+		return "", err
 	}
 
 	var buffer bytes.Buffer

@@ -21,10 +21,12 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"net/http"
 	"os"
-	"reflect"
+	"sync/atomic"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -32,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2/textlogger"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -39,11 +42,6 @@ import (
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/pkg/k8scache"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
-	"github.com/projectsveltos/libsveltos/lib/deployer"
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/client-go/rest"
-	"net/http"
-	"sync/atomic"
 )
 
 // TestOptimisticSSAResourceVersionGuard verifies against a real kube-apiserver that
@@ -168,99 +166,6 @@ func TestOptimisticSSAResourceVersionGuard(t *testing.T) {
 	}
 	if recreated.GetUID() == uid4 {
 		t.Fatalf("expected fresh UID on recreation, got same UID %s", uid4)
-	}
-}
-
-func TestParseUnstructuredSectionParity(t *testing.T) {
-	logger := textlogger.NewLogger(textlogger.NewConfig())
-	cases := []struct {
-		name    string
-		section string
-		wantErr bool
-	}{
-		{
-			name:    "empty and comments",
-			section: "# just a comment\n\n   # another comment\n",
-		},
-		{
-			name: "single yaml configmap",
-			section: `apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: cm1
-  namespace: default
-data:
-  a: "1"
-`,
-		},
-		{
-			name: "multi-doc yaml with empty doc",
-			section: `apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: cm1
-  namespace: default
----
-# empty doc
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: cm2
-  namespace: default
-data:
-  b: "2"
-`,
-		},
-		{
-			name:    "json document",
-			section: `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"json-cm","namespace":"default"},"data":{"k":"v"}}`,
-		},
-		{
-			name: "yaml string array",
-			section: `- |
-  apiVersion: v1
-  kind: ConfigMap
-  metadata:
-    name: arr-cm-1
-    namespace: default
-- |
-  apiVersion: v1
-  kind: ConfigMap
-  metadata:
-    name: arr-cm-2
-    namespace: default
-`,
-		},
-		{
-			name:    "invalid yaml",
-			section: ":\n  - : [invalid",
-			wantErr: true,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, gotErr := parseUnstructuredSection(tc.section, logger)
-			want, wantErr := deployer.GetUnstructured([]byte(tc.section), logger)
-			if tc.wantErr {
-				if gotErr == nil {
-					t.Fatalf("expected error, got nil (parsed %d objects)", len(got))
-				}
-				return
-			}
-			if gotErr != nil || wantErr != nil {
-				t.Fatalf("unexpected error: gotErr=%v wantErr=%v", gotErr, wantErr)
-			}
-			if len(got) != len(want) {
-				t.Fatalf("len mismatch: got %d want %d", len(got), len(want))
-			}
-			for i := range want {
-				if !reflect.DeepEqual(got[i].Object, want[i].Object) {
-					t.Fatalf("doc %d mismatch:\ngot:  %#v\nwant: %#v", i, got[i].Object, want[i].Object)
-				}
-			}
-		})
 	}
 }
 
@@ -558,29 +463,6 @@ func TestDecodeHelmReleaseSecretAndDriftCache(t *testing.T) {
 		t.Fatalf("expected Helm system label 'owner' to be stripped, got %+v", rel.Labels)
 	}
 
-	// 1b. Streaming summary decoder must match releaseToReleaseInfo identically while skipping Manifest/Templates/Files.
-	wantInfo := releaseToReleaseInfo(rel)
-	gotInfo, gotName, gotVer, sumErr := decodeHelmReleaseSummary(gzSecret)
-	if sumErr != nil {
-		t.Fatalf("decodeHelmReleaseSummary(gz): %v", sumErr)
-	}
-	if gotName != "demo" || gotVer != 3 ||
-		gotInfo.ReleaseName != wantInfo.ReleaseName ||
-		gotInfo.ReleaseNamespace != wantInfo.ReleaseNamespace ||
-		gotInfo.Revision != wantInfo.Revision ||
-		gotInfo.Status != wantInfo.Status ||
-		gotInfo.Chart != wantInfo.Chart ||
-		gotInfo.ChartVersion != wantInfo.ChartVersion ||
-		gotInfo.AppVersion != wantInfo.AppVersion ||
-		gotInfo.Icon != wantInfo.Icon ||
-		gotInfo.FullValues["replicas"] != wantInfo.FullValues["replicas"] ||
-		gotInfo.ReleaseLabels["app"] != "demo-user" {
-		t.Fatalf("summary mismatch: got=%+v want=%+v", gotInfo, wantInfo)
-	}
-	if _, hasSys := gotInfo.ReleaseLabels["owner"]; hasSys {
-		t.Fatalf("expected summary to strip Helm system label 'owner', got %+v", gotInfo.ReleaseLabels)
-	}
-
 	// 2. Uncompressed base64 (legacy Helm storage format).
 	plainSecret := &corev1.Secret{
 		Data: map[string][]byte{
@@ -590,9 +472,6 @@ func TestDecodeHelmReleaseSecretAndDriftCache(t *testing.T) {
 	rel2, err := decodeHelmReleaseSecret(plainSecret)
 	if err != nil || rel2.Version != 3 {
 		t.Fatalf("decode uncompressed secret failed: rel=%+v err=%v", rel2, err)
-	}
-	if sumPlain, _, plainVer, pErr := decodeHelmReleaseSummary(plainSecret); pErr != nil || plainVer != 3 || sumPlain.Chart != "demo-chart" {
-		t.Fatalf("decodeHelmReleaseSummary(plain) failed: info=%+v ver=%d err=%v", sumPlain, plainVer, pErr)
 	}
 
 	// 3. Corrupt payload or missing info section must return an error so callers fall back cleanly.
@@ -605,17 +484,11 @@ func TestDecodeHelmReleaseSecretAndDriftCache(t *testing.T) {
 	if _, err := decodeHelmReleaseSecret(noInfoSecret); err == nil {
 		t.Fatalf("expected error on release secret missing info section")
 	}
-	if _, _, _, err := decodeHelmReleaseSummary(noInfoSecret); err == nil {
-		t.Fatalf("expected summary error on release secret missing info section")
-	}
 	trailingSecret := &corev1.Secret{
 		Data: map[string][]byte{"release": []byte(base64.StdEncoding.EncodeToString([]byte(payloadJSON + `{"extra":1}`)))},
 	}
 	if _, err := decodeHelmReleaseSecret(trailingSecret); err == nil {
 		t.Fatalf("expected error on trailing JSON value in release payload")
-	}
-	if _, _, _, err := decodeHelmReleaseSummary(trailingSecret); err == nil {
-		t.Fatalf("expected summary error on trailing JSON value in release payload")
 	}
 
 	// 3b. Oversized gzip payload must fail closed with errHelmReleaseTooLarge.
@@ -636,9 +509,6 @@ func TestDecodeHelmReleaseSecretAndDriftCache(t *testing.T) {
 	if _, err := decodeHelmReleaseSecret(bombSecret); err != errHelmReleaseTooLarge {
 		t.Fatalf("expected errHelmReleaseTooLarge for >32MiB gzip payload, got: %v", err)
 	}
-	if _, _, _, err := decodeHelmReleaseSummary(bombSecret); err != errHelmReleaseTooLarge {
-		t.Fatalf("expected summary errHelmReleaseTooLarge for >32MiB gzip payload, got: %v", err)
-	}
 
 	// 3c. Oversized valid-JSON gzip payload must also fail closed with errHelmReleaseTooLarge.
 	var jsonBombBuf bytes.Buffer
@@ -655,8 +525,8 @@ func TestDecodeHelmReleaseSecretAndDriftCache(t *testing.T) {
 	jsonBombSecret := &corev1.Secret{
 		Data: map[string][]byte{"release": []byte(base64.StdEncoding.EncodeToString(jsonBombBuf.Bytes()))},
 	}
-	if _, _, _, err := decodeHelmReleaseSummary(jsonBombSecret); err != errHelmReleaseTooLarge {
-		t.Fatalf("expected summary errHelmReleaseTooLarge for >32MiB valid-JSON gzip payload, got: %v", err)
+	if _, err := decodeHelmReleaseSecret(jsonBombSecret); err != errHelmReleaseTooLarge {
+		t.Fatalf("expected errHelmReleaseTooLarge for >32MiB valid-JSON gzip payload, got: %v", err)
 	}
 
 	// 4. Drift resources LRU cache isolation & superseded-RV eviction.

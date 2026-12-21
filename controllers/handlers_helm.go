@@ -3349,17 +3349,83 @@ type helmReleaseCacheKey struct {
 	secretRV    string
 }
 
-type helmReleaseLRUEntry struct {
-	key   helmReleaseCacheKey
-	scope helmReleaseScopeKey
-	info  *releaseInfo
+type scopedLRUEntry[K comparable, S comparable, V any] struct {
+	key   K
+	scope S
+	val   V
+}
+
+type scopedLRU[K comparable, S comparable, V any] struct {
+	mu          sync.Mutex
+	maxSize     int
+	entries     map[K]*list.Element
+	latestScope map[S]K
+	lru         *list.List
+}
+
+func newScopedLRU[K comparable, S comparable, V any](maxSize int) *scopedLRU[K, S, V] {
+	return &scopedLRU[K, S, V]{
+		maxSize:     maxSize,
+		entries:     make(map[K]*list.Element),
+		latestScope: make(map[S]K),
+		lru:         list.New(),
+	}
+}
+
+func (c *scopedLRU[K, S, V]) Get(key K) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.entries[key]; ok {
+		c.lru.MoveToFront(elem)
+		return elem.Value.(*scopedLRUEntry[K, S, V]).val, true
+	}
+	var zero V
+	return zero, false
+}
+
+func (c *scopedLRU[K, S, V]) Put(key K, scope S, val V) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if prevKey, hasPrev := c.latestScope[scope]; hasPrev && prevKey != key {
+		if prevElem, ok := c.entries[prevKey]; ok {
+			c.lru.Remove(prevElem)
+			delete(c.entries, prevKey)
+		}
+	}
+	if elem, ok := c.entries[key]; ok {
+		elem.Value.(*scopedLRUEntry[K, S, V]).val = val
+		c.lru.MoveToFront(elem)
+		c.latestScope[scope] = key
+		return
+	}
+	for c.lru.Len() >= c.maxSize {
+		oldest := c.lru.Back()
+		if oldest == nil {
+			break
+		}
+		c.lru.Remove(oldest)
+		old := oldest.Value.(*scopedLRUEntry[K, S, V])
+		delete(c.entries, old.key)
+		if cur, ok := c.latestScope[old.scope]; ok && cur == old.key {
+			delete(c.latestScope, old.scope)
+		}
+	}
+	elem := c.lru.PushFront(&scopedLRUEntry[K, S, V]{key: key, scope: scope, val: val})
+	c.entries[key] = elem
+	c.latestScope[scope] = key
+}
+
+func (c *scopedLRU[K, S, V]) Reset() {
+	c.mu.Lock()
+	clear(c.entries)
+	clear(c.latestScope)
+	c.lru.Init()
+	c.mu.Unlock()
 }
 
 var (
-	helmReleaseCacheMu     sync.Mutex
-	helmReleaseCache       = make(map[helmReleaseCacheKey]*list.Element)
-	helmReleaseLatestScope = make(map[helmReleaseScopeKey]helmReleaseCacheKey)
-	helmReleaseCacheLRU    = list.New()
+	helmReleaseInfoCache = newScopedLRU[helmReleaseCacheKey, helmReleaseScopeKey, *releaseInfo](maxCachedHelmReleaseInfos)
+	helmDriftResCache    = newScopedLRU[helmDriftCacheKey, helmReleaseScopeKey, []libsveltosv1beta1.ResourceSummaryResource](maxCachedHelmReleaseInfos)
 )
 
 func deepCopyHelmAny(v interface{}) interface{} {
@@ -3411,17 +3477,10 @@ func cloneReleaseInfo(src *releaseInfo) *releaseInfo {
 }
 
 func lookupCachedHelmReleaseInfo(key helmReleaseCacheKey) (*releaseInfo, bool) {
-	helmReleaseCacheMu.Lock()
-	var cached *releaseInfo
-	if elem, ok := helmReleaseCache[key]; ok {
-		helmReleaseCacheLRU.MoveToFront(elem)
-		cached = elem.Value.(*helmReleaseLRUEntry).info
-	}
-	helmReleaseCacheMu.Unlock()
-	if cached == nil {
+	cached, ok := helmReleaseInfoCache.Get(key)
+	if !ok || cached == nil {
 		return nil, false
 	}
-	// cached is immutable once stored; deep-copy outside the mutex to avoid contention.
 	return cloneReleaseInfo(cached), true
 }
 
@@ -3429,49 +3488,15 @@ func storeCachedHelmReleaseInfo(key helmReleaseCacheKey, info *releaseInfo) {
 	if info == nil {
 		return
 	}
-	cp := cloneReleaseInfo(info)
-	scope := helmReleaseScopeKey{
+	helmReleaseInfoCache.Put(key, helmReleaseScopeKey{
 		clusterID:   key.clusterID,
 		namespace:   key.namespace,
 		releaseName: key.releaseName,
-	}
-	helmReleaseCacheMu.Lock()
-	defer helmReleaseCacheMu.Unlock()
-	if prevKey, hasPrev := helmReleaseLatestScope[scope]; hasPrev && prevKey != key {
-		if prevElem, ok := helmReleaseCache[prevKey]; ok {
-			helmReleaseCacheLRU.Remove(prevElem)
-			delete(helmReleaseCache, prevKey)
-		}
-	}
-	if elem, ok := helmReleaseCache[key]; ok {
-		elem.Value.(*helmReleaseLRUEntry).info = cp
-		helmReleaseCacheLRU.MoveToFront(elem)
-		helmReleaseLatestScope[scope] = key
-		return
-	}
-	for helmReleaseCacheLRU.Len() >= maxCachedHelmReleaseInfos {
-		oldest := helmReleaseCacheLRU.Back()
-		if oldest == nil {
-			break
-		}
-		helmReleaseCacheLRU.Remove(oldest)
-		oldEntry := oldest.Value.(*helmReleaseLRUEntry)
-		delete(helmReleaseCache, oldEntry.key)
-		if cur, ok := helmReleaseLatestScope[oldEntry.scope]; ok && cur == oldEntry.key {
-			delete(helmReleaseLatestScope, oldEntry.scope)
-		}
-	}
-	elem := helmReleaseCacheLRU.PushFront(&helmReleaseLRUEntry{key: key, scope: scope, info: cp})
-	helmReleaseCache[key] = elem
-	helmReleaseLatestScope[scope] = key
+	}, cloneReleaseInfo(info))
 }
 
 func resetHelmReleaseInfoCache() {
-	helmReleaseCacheMu.Lock()
-	clear(helmReleaseCache)
-	clear(helmReleaseLatestScope)
-	helmReleaseCacheLRU.Init()
-	helmReleaseCacheMu.Unlock()
+	helmReleaseInfoCache.Reset()
 }
 
 // latestHelmReleaseSecretMeta issues a lightweight PartialObjectMetadata list of Helm
@@ -3656,63 +3681,6 @@ func decodeHelmReleaseSecret(secret *corev1.Secret) (*releasev1.Release, error) 
 	return &rls, nil
 }
 
-type helmReleaseSummaryPayload struct {
-	Name      string          `json:"name,omitempty"`
-	Namespace string          `json:"namespace,omitempty"`
-	Version   int             `json:"version,omitempty"`
-	Info      *releasev1.Info `json:"info,omitempty"`
-	Config    map[string]any  `json:"config,omitempty"`
-	Chart     *struct {
-		Metadata *struct {
-			Name       string `json:"name,omitempty"`
-			Version    string `json:"version,omitempty"`
-			AppVersion string `json:"appVersion,omitempty"`
-			Icon       string `json:"icon,omitempty"`
-		} `json:"metadata"`
-		Values map[string]any `json:"values"`
-	} `json:"chart,omitempty"`
-}
-
-// decodeHelmReleaseSummary decodes only the metadata, status, and values fields needed
-// by getReleaseInfo, skipping large Manifest, Hooks, Templates, and Files sections.
-func decodeHelmReleaseSummary(secret *corev1.Secret) (*releaseInfo, string, int, error) {
-	var p helmReleaseSummaryPayload
-	if err := decodeHelmReleasePayload(secret, &p); err != nil {
-		return nil, "", 0, err
-	}
-	if p.Info == nil {
-		return nil, "", 0, errors.New("helm release secret missing info section")
-	}
-	fullValues := make(map[string]any)
-	if p.Chart != nil {
-		for k, v := range p.Chart.Values {
-			fullValues[k] = v
-		}
-	}
-	if err := mergo.Merge(&fullValues, p.Config, mergo.WithOverride); err != nil {
-		fullValues = p.Config
-	}
-	element := &releaseInfo{
-		ReleaseName:      p.Name,
-		ReleaseNamespace: p.Namespace,
-		Revision:         strconv.Itoa(p.Version),
-		Status:           p.Info.Status.String(),
-		ReleaseLabels:    filterHelmSystemLabels(secret.Labels),
-		Values:           p.Config,
-		FullValues:       fullValues,
-	}
-	if p.Chart != nil && p.Chart.Metadata != nil {
-		element.AppVersion = p.Chart.Metadata.AppVersion
-		element.Chart = p.Chart.Metadata.Name
-		element.ChartVersion = p.Chart.Metadata.Version
-		element.Icon = p.Chart.Metadata.Icon
-	}
-	if lastDeployed := p.Info.LastDeployed; !lastDeployed.IsZero() {
-		element.Updated = metav1.Time{Time: lastDeployed}
-	}
-	return element, p.Name, p.Version, nil
-}
-
 // getLatestHelmReleaseBySecret finds the highest-version Helm release Secret via a
 // PartialObjectMetadata list and fetches+decodes ONLY that single Secret, avoiding
 // Helm Storage.Last/Secrets.Query downloading and decoding all historical revisions.
@@ -3762,35 +3730,8 @@ type helmDriftCacheKey struct {
 	secretRV    string
 }
 
-type helmDriftScopeKey struct {
-	clusterID   [32]byte
-	namespace   string
-	releaseName string
-}
-
-type helmDriftLRUEntry struct {
-	key       helmDriftCacheKey
-	scope     helmDriftScopeKey
-	resources []libsveltosv1beta1.ResourceSummaryResource
-}
-
-var (
-	helmDriftCacheMu     sync.Mutex
-	helmDriftCache       = make(map[helmDriftCacheKey]*list.Element)
-	helmDriftLatestScope = make(map[helmDriftScopeKey]helmDriftCacheKey)
-	helmDriftCacheLRU    = list.New()
-)
-
 func lookupCachedHelmDriftResources(key helmDriftCacheKey) ([]libsveltosv1beta1.ResourceSummaryResource, bool) {
-	helmDriftCacheMu.Lock()
-	var cached []libsveltosv1beta1.ResourceSummaryResource
-	var ok bool
-	if elem, exists := helmDriftCache[key]; exists {
-		helmDriftCacheLRU.MoveToFront(elem)
-		cached = elem.Value.(*helmDriftLRUEntry).resources
-		ok = true
-	}
-	helmDriftCacheMu.Unlock()
+	cached, ok := helmDriftResCache.Get(key)
 	if !ok {
 		return nil, false
 	}
@@ -3802,40 +3743,11 @@ func lookupCachedHelmDriftResources(key helmDriftCacheKey) ([]libsveltosv1beta1.
 func storeCachedHelmDriftResources(key helmDriftCacheKey, resources []libsveltosv1beta1.ResourceSummaryResource) {
 	cp := make([]libsveltosv1beta1.ResourceSummaryResource, len(resources))
 	copy(cp, resources)
-	scope := helmDriftScopeKey{
+	helmDriftResCache.Put(key, helmReleaseScopeKey{
 		clusterID:   key.clusterID,
 		namespace:   key.namespace,
 		releaseName: key.releaseName,
-	}
-	helmDriftCacheMu.Lock()
-	defer helmDriftCacheMu.Unlock()
-	if prevKey, hasPrev := helmDriftLatestScope[scope]; hasPrev && prevKey != key {
-		if prevElem, ok := helmDriftCache[prevKey]; ok {
-			helmDriftCacheLRU.Remove(prevElem)
-			delete(helmDriftCache, prevKey)
-		}
-	}
-	if elem, ok := helmDriftCache[key]; ok {
-		elem.Value.(*helmDriftLRUEntry).resources = cp
-		helmDriftCacheLRU.MoveToFront(elem)
-		helmDriftLatestScope[scope] = key
-		return
-	}
-	for helmDriftCacheLRU.Len() >= maxCachedHelmReleaseInfos {
-		oldest := helmDriftCacheLRU.Back()
-		if oldest == nil {
-			break
-		}
-		helmDriftCacheLRU.Remove(oldest)
-		oldEntry := oldest.Value.(*helmDriftLRUEntry)
-		delete(helmDriftCache, oldEntry.key)
-		if cur, ok := helmDriftLatestScope[oldEntry.scope]; ok && cur == oldEntry.key {
-			delete(helmDriftLatestScope, oldEntry.scope)
-		}
-	}
-	elem := helmDriftCacheLRU.PushFront(&helmDriftLRUEntry{key: key, scope: scope, resources: cp})
-	helmDriftCache[key] = elem
-	helmDriftLatestScope[scope] = key
+	}, cp)
 }
 
 func getReleaseInfo(ctx context.Context, releaseName, releaseNamespace, kubeconfig string,
@@ -3863,15 +3775,16 @@ func getReleaseInfo(ctx context.Context, releaseName, releaseNamespace, kubeconf
 				if cached, hit := lookupCachedHelmReleaseInfo(cacheKey); hit {
 					return cached, nil
 				}
-				// Cold miss: fetch and stream-decode ONLY the single latest release Secret's
-				// summary fields instead of downloading every historical revision.
+				// Cold miss: fetch and decode ONLY the single latest release Secret instead of
+				// running Helm Storage.Last / Secrets.Query over every historical revision.
 				if entry.Clientset != nil {
 					if secret, getErr := entry.Clientset.CoreV1().Secrets(releaseNamespace).Get(ctx, latest.Name, metav1.GetOptions{}); getErr == nil {
-						info, decodedName, decodedVer, decErr := decodeHelmReleaseSummary(secret)
+						decoded, decErr := decodeHelmReleaseSecret(secret)
 						if errors.Is(decErr, errHelmReleaseTooLarge) {
 							return nil, decErr
 						}
-						if decErr == nil && info != nil && decodedVer == latestVer && decodedName == releaseName {
+						if decErr == nil && decoded != nil && decoded.Version == latestVer && decoded.Name == releaseName {
+							info := releaseToReleaseInfo(decoded)
 							if secret.UID != "" && secret.ResourceVersion != "" {
 								resolvedKey := cacheKey
 								resolvedKey.secretUID = string(secret.UID)

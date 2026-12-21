@@ -47,7 +47,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
-	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 )
 
@@ -1269,7 +1268,12 @@ func analyzeTraceFile(path string, report *BenchReport) error {
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 1024*1024), 10*1024*1024)
 	for scanner.Scan() {
-		var rec sveltosotel.SpanRecord
+		var rec struct {
+			Name       string         `json:"name"`
+			DurationMs float64        `json:"durationMs"`
+			Status     string         `json:"status"`
+			Attributes map[string]any `json:"attributes,omitempty"`
+		}
 		if err := json.Unmarshal(scanner.Bytes(), &rec); err != nil {
 			continue
 		}

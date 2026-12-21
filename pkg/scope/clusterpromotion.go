@@ -21,6 +21,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/pkg/errors"
+	"sigs.k8s.io/cluster-api/util/patch"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
@@ -44,11 +45,15 @@ func NewClusterPromotionScope(params *ClusterPromotionScopeParams) (*ClusterProm
 		return nil, errors.New("failed to generate new scope from nil ClusterPromotion")
 	}
 
+	helper, err := patch.NewHelper(params.ClusterPromotion, params.Client)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to init patch helper")
+	}
 	return &ClusterPromotionScope{
 		Logger:           params.Logger,
 		client:           params.Client,
 		ClusterPromotion: params.ClusterPromotion,
-		patchHelper:      newFastPatcher(params.ClusterPromotion, params.Client),
+		patchHelper:      helper,
 		controllerName:   params.ControllerName,
 	}, nil
 }
@@ -57,7 +62,7 @@ func NewClusterPromotionScope(params *ClusterPromotionScopeParams) (*ClusterProm
 type ClusterPromotionScope struct {
 	logr.Logger
 	client           client.Client
-	patchHelper      *fastPatcher
+	patchHelper      *patch.Helper
 	ClusterPromotion *configv1beta1.ClusterPromotion
 	controllerName   string
 }

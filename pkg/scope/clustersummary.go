@@ -23,6 +23,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/pkg/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/cluster-api/util/patch"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
@@ -48,12 +49,17 @@ func NewClusterSummaryScope(params *ClusterSummaryScopeParams) (*ClusterSummaryS
 		return nil, errors.New("failed to generate new scope from nil ClusterSummary")
 	}
 
+	helper, err := patch.NewHelper(params.ClusterSummary, params.Client)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to init patch helper")
+	}
+
 	return &ClusterSummaryScope{
 		Logger:         params.Logger,
 		client:         params.Client,
 		Profile:        params.Profile,
 		ClusterSummary: params.ClusterSummary,
-		patchHelper:    newFastPatcher(params.ClusterSummary, params.Client),
+		patchHelper:    helper,
 		controllerName: params.ControllerName,
 	}, nil
 }
@@ -62,7 +68,7 @@ func NewClusterSummaryScope(params *ClusterSummaryScopeParams) (*ClusterSummaryS
 type ClusterSummaryScope struct {
 	logr.Logger
 	client         client.Client
-	patchHelper    *fastPatcher
+	patchHelper    *patch.Helper
 	Profile        client.Object
 	ClusterSummary *configv1beta1.ClusterSummary
 	controllerName string

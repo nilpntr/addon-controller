@@ -113,7 +113,6 @@ var (
 	helmChartUpdateCheckInterval time.Duration
 	otelEndpoint                 string
 	otelInsecure                 bool
-	otelTraceFile                string
 	otelSampleRatio              float64
 	otelServiceName              string
 )
@@ -165,7 +164,6 @@ func Run() {
 		ServiceVersion: version,
 		OTLPEndpoint:   otelEndpoint,
 		OTLPInsecure:   otelInsecure,
-		TraceFile:      otelTraceFile,
 		SampleRatio:    otelSampleRatio,
 	})
 	if err != nil {
@@ -421,8 +419,6 @@ func initFlags(fs *pflag.FlagSet) {
 		"OTLP gRPC endpoint for OpenTelemetry traces (e.g. localhost:4317). Disabled when empty.")
 	fs.BoolVar(&otelInsecure, "otel-insecure", false,
 		"Use insecure (non-TLS) gRPC connection for OTLP trace export (defaults to false).")
-	fs.StringVar(&otelTraceFile, "otel-trace-file", "",
-		"Write OpenTelemetry spans as NDJSON to this file path (useful for local/cluster benchmarking).")
 	fs.Float64Var(&otelSampleRatio, "otel-sample-ratio", 1.0,
 		"OpenTelemetry trace sampling ratio in (0, 1].")
 	fs.StringVar(&otelServiceName, "otel-service-name", "sveltos-addon-controller",
@@ -818,19 +814,17 @@ func startControllersAndWatchers(ctx context.Context, mgr manager.Manager) {
 		setupLog.Error(err, "unable to create controller", "controller", configv1beta1.ClusterSummaryKind)
 		os.Exit(1)
 	}
-	controllers.SetWatcherEnqueueFunc(clusterSummaryReconciler.EnqueueClusterSummary)
 	watchersForCAPI = append(watchersForCAPI, clusterSummaryReconciler)
 	watchersForFlux = append(watchersForFlux, clusterSummaryReconciler)
 
-	// Ensure process-wide dynamic GVK reflectors are stopped and idle k8scache entries
-	// (e.g. rotated tokens) are periodically swept and closed on manager shutdown.
+	// Periodically sweep idle k8scache entries (e.g. rotated tokens) and close idle
+	// connections cleanly on manager shutdown.
 	_ = mgr.Add(manager.RunnableFunc(func(runCtx context.Context) error {
 		ticker := time.NewTicker(5 * time.Minute)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-runCtx.Done():
-				controllers.StopAllWatchers()
 				k8scache.Default().Clear()
 				return nil
 			case <-ticker.C:

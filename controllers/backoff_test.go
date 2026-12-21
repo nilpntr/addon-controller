@@ -28,7 +28,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
-	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	libsveltosset "github.com/projectsveltos/libsveltos/lib/set"
 )
@@ -164,80 +163,4 @@ func TestWakeClusterSummariesInFailureBackoff(t *testing.T) {
 	}
 	// Clean up ns-b/cs-3 timer.
 	r.clearDeployerFailureBackoff(types.NamespacedName{Namespace: "ns-b", Name: "cs-3"})
-}
-
-func TestRecentlyProvisionedDependsOnShortCircuit(t *testing.T) {
-	r := &ClusterSummaryReconciler{}
-	key := types.NamespacedName{Namespace: "ns", Name: "t1-cs"}
-
-	provisionedCS := &configv1beta1.ClusterSummary{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace:       "ns",
-			Name:            "t1-cs",
-			UID:             "uid-1",
-			Generation:      2,
-			ResourceVersion: "100",
-		},
-		Spec: configv1beta1.ClusterSummarySpec{
-			ClusterProfileSpec: configv1beta1.Spec{
-				PolicyRefs: []configv1beta1.PolicyRef{{Name: "cm", Namespace: "ns", Kind: "ConfigMap"}},
-			},
-		},
-		Status: configv1beta1.ClusterSummaryStatus{
-			FeatureSummaries: []configv1beta1.FeatureSummary{
-				{FeatureID: libsveltosv1beta1.FeatureResources, Status: libsveltosv1beta1.FeatureStatusProvisioned},
-			},
-		},
-	}
-	r.recordWrittenRV(key, provisionedCS)
-
-	// Stale informer copy (older RV, same UID & Generation) short-circuits.
-	stale := &configv1beta1.ClusterSummary{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace:       "ns",
-			Name:            "t1-cs",
-			UID:             "uid-1",
-			Generation:      2,
-			ResourceVersion: "95",
-		},
-	}
-	if !r.isRecentlyProvisioned(key, stale) {
-		t.Fatal("expected stale informer copy with older RV and matching UID/Generation to short-circuit")
-	}
-
-	// Newer generation must NOT short-circuit.
-	newerGen := stale.DeepCopy()
-	newerGen.Generation = 3
-	if r.isRecentlyProvisioned(key, newerGen) {
-		t.Fatal("newer generation must not short-circuit")
-	}
-
-	// Equal RV must NOT short-circuit (the informer already holds rec.rv and says not Provisioned).
-	equalRV := stale.DeepCopy()
-	equalRV.ResourceVersion = "100"
-	if r.isRecentlyProvisioned(key, equalRV) {
-		t.Fatal("equal RV must not short-circuit")
-	}
-
-	// Newer RV must NOT short-circuit (status may have moved away from Provisioned).
-	newerRV := stale.DeepCopy()
-	newerRV.ResourceVersion = "101"
-	if r.isRecentlyProvisioned(key, newerRV) {
-		t.Fatal("newer RV must not short-circuit")
-	}
-
-	// Different UID (recreated object) must NOT short-circuit.
-	otherUID := stale.DeepCopy()
-	otherUID.UID = "uid-2"
-	if r.isRecentlyProvisioned(key, otherUID) {
-		t.Fatal("different UID must not short-circuit")
-	}
-
-	// Deleting object must NOT short-circuit.
-	now := metav1.Now()
-	deleting := stale.DeepCopy()
-	deleting.DeletionTimestamp = &now
-	if r.isRecentlyProvisioned(key, deleting) {
-		t.Fatal("deleting ClusterSummary must not short-circuit")
-	}
 }

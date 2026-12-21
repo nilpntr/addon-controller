@@ -198,11 +198,8 @@ func deployerFailureBackoffDelay(consecutiveFailures int) time.Duration {
 }
 
 type writtenRVRecord struct {
-	rv          uint64
-	uid         types.UID
-	generation  int64
-	provisioned bool
-	expiresAt   time.Time
+	rv        uint64
+	expiresAt time.Time
 }
 
 const writtenRVTTL = 10 * time.Second
@@ -514,7 +511,7 @@ func (r *ClusterSummaryReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			}
 			reterr = err
 		} else {
-			r.recordWrittenRV(req.NamespacedName, clusterSummary)
+			r.recordWrittenRV(req.NamespacedName, clusterSummary.ResourceVersion)
 			r.requeueWaitingClusterSummaries(ctx, clusterSummary, wasProvisioned, logger)
 		}
 	}()
@@ -2257,51 +2254,21 @@ func (r *ClusterSummaryReconciler) shardConfigMapClient() client.Client {
 	return r.Client
 }
 
-func (r *ClusterSummaryReconciler) recordWrittenRV(key types.NamespacedName, cs *configv1beta1.ClusterSummary) {
-	if cs == nil {
-		return
-	}
-	parsed, err := strconv.ParseUint(cs.ResourceVersion, 10, 64)
+func (r *ClusterSummaryReconciler) recordWrittenRV(key types.NamespacedName, rv string) {
+	parsed, err := strconv.ParseUint(rv, 10, 64)
 	if err != nil || parsed == 0 {
 		return
 	}
 	now := time.Now()
-	provisioned := cs.DeletionTimestamp.IsZero() && isCluterSummaryProvisioned(cs)
 	r.rvMu.Lock()
 	if r.lastWrittenRV == nil {
 		r.lastWrittenRV = make(map[types.NamespacedName]writtenRVRecord)
 	}
 	cur := r.lastWrittenRV[key]
 	if parsed >= cur.rv || now.After(cur.expiresAt) {
-		r.lastWrittenRV[key] = writtenRVRecord{
-			rv:          parsed,
-			uid:         cs.UID,
-			generation:  cs.Generation,
-			provisioned: provisioned,
-			expiresAt:   now.Add(writtenRVTTL),
-		}
+		r.lastWrittenRV[key] = writtenRVRecord{rv: parsed, expiresAt: now.Add(writtenRVTTL)}
 	}
 	r.rvMu.Unlock()
-}
-
-func (r *ClusterSummaryReconciler) isRecentlyProvisioned(key types.NamespacedName, cs *configv1beta1.ClusterSummary) bool {
-	if cs == nil || !cs.DeletionTimestamp.IsZero() || cs.UID == "" {
-		return false
-	}
-	parsed, err := strconv.ParseUint(cs.ResourceVersion, 10, 64)
-	if err != nil || parsed == 0 {
-		return false
-	}
-	now := time.Now()
-	r.rvMu.Lock()
-	rec, ok := r.lastWrittenRV[key]
-	if ok && now.After(rec.expiresAt) {
-		delete(r.lastWrittenRV, key)
-		r.rvMu.Unlock()
-		return false
-	}
-	r.rvMu.Unlock()
-	return ok && rec.provisioned && rec.uid == cs.UID && rec.generation == cs.Generation && parsed < rec.rv
 }
 
 func (r *ClusterSummaryReconciler) isStaleRV(key types.NamespacedName, rv string) bool {
@@ -2437,15 +2404,12 @@ func (r *ClusterSummaryReconciler) areDependenciesDeployed(ctx context.Context, 
 		}
 
 		if !isCluterSummaryProvisioned(cs) {
-			csKey := types.NamespacedName{Namespace: cs.Namespace, Name: cs.Name}
-			if r.isRecentlyProvisioned(csKey, cs) {
-				continue
-			}
 			// Guard against informer-cache lag right after a prerequisite becomes Provisioned
 			// and immediately wakes its dependents via GenericEvents.
 			if managementClusterAPIReader != nil {
 				liveCS := &configv1beta1.ClusterSummary{}
-				if liveErr := managementClusterAPIReader.Get(ctx, csKey, liveCS); liveErr == nil &&
+				if liveErr := managementClusterAPIReader.Get(ctx,
+					types.NamespacedName{Namespace: cs.Namespace, Name: cs.Name}, liveCS); liveErr == nil &&
 					isCluterSummaryProvisioned(liveCS) {
 					continue
 				}

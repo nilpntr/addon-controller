@@ -33,6 +33,7 @@ import (
 	"github.com/dariubs/percent"
 	"github.com/go-logr/logr"
 	"github.com/pkg/errors"
+	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -602,43 +603,26 @@ func updateClusterConfigurations(ctx context.Context, c client.Client, profileSc
 		return nil
 	}
 
-	const maxParallel = 16
-	sem := make(chan struct{}, min(maxParallel, len(refs)))
-	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		firstErr error
-	)
+	var g errgroup.Group
+	g.SetLimit(16)
 	for i := range refs {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(cluster corev1.ObjectReference) {
-			defer wg.Done()
-			defer func() { <-sem }()
+		cluster := refs[i]
+		g.Go(func() error {
 			clusterConfiguration, err := createClusterConfiguration(ctx, c, profileScope.Profile, &cluster)
 			if err != nil {
 				profileScope.Error(err, fmt.Sprintf("failed to create ClusterConfiguration for cluster %s/%s",
 					cluster.Namespace, cluster.Name))
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				errMu.Unlock()
-				return
+				return err
 			}
 			if err := updateClusterConfigurationWithProfile(ctx, c, profileScope.Profile, clusterConfiguration); err != nil {
 				profileScope.Error(err, fmt.Sprintf("failed to update ClusterConfiguration for cluster %s/%s",
 					cluster.Namespace, cluster.Name))
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				errMu.Unlock()
+				return err
 			}
-		}(refs[i])
+			return nil
+		})
 	}
-	wg.Wait()
-	return firstErr
+	return g.Wait()
 }
 
 // cleanClusterConfigurations finds all ClusterConfigurations currently owned by ClusterProfile/Profile.
@@ -711,30 +695,18 @@ func cleanClusterConfigurations(ctx context.Context, c client.Client, profileSco
 		return nil
 	}
 
-	const maxParallel = 16
-	sem := make(chan struct{}, min(maxParallel, len(toClean)))
-	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		firstErr error
-	)
+	var g errgroup.Group
+	g.SetLimit(16)
 	for _, cc := range toClean {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(target *configv1beta1.ClusterConfiguration) {
-			defer wg.Done()
-			defer func() { <-sem }()
+		target := cc
+		g.Go(func() error {
 			if cErr := cleanClusterConfiguration(ctx, c, profileScope.Profile, target); cErr != nil && !apierrors.IsNotFound(cErr) {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = cErr
-				}
-				errMu.Unlock()
+				return cErr
 			}
-		}(cc)
+			return nil
+		})
 	}
-	wg.Wait()
-	return firstErr
+	return g.Wait()
 }
 
 func clusterConfigurationReferencesProfile(cc *configv1beta1.ClusterConfiguration,
@@ -1792,30 +1764,18 @@ func cleanClusterReports(ctx context.Context, c client.Client, profileScope *sco
 		return nil
 	}
 
-	const maxParallel = 16
-	sem := make(chan struct{}, min(maxParallel, len(clusterReportList.Items)))
-	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		firstErr error
-	)
+	var g errgroup.Group
+	g.SetLimit(16)
 	for i := range clusterReportList.Items {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(cr *configv1beta1.ClusterReport) {
-			defer wg.Done()
-			defer func() { <-sem }()
+		cr := &clusterReportList.Items[i]
+		g.Go(func() error {
 			if dErr := c.Delete(ctx, cr); dErr != nil && !apierrors.IsNotFound(dErr) {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = dErr
-				}
-				errMu.Unlock()
+				return dErr
 			}
-		}(&clusterReportList.Items[i])
+			return nil
+		})
 	}
-	wg.Wait()
-	return firstErr
+	return g.Wait()
 }
 
 // getProfileSpecHash returns hash of current clusterProfile/Profile Spec.

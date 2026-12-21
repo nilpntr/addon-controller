@@ -17,7 +17,6 @@ limitations under the License.
 package dependencymanager
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -26,6 +25,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gdexlab/go-render/render"
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -33,10 +33,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
-	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	libsveltosset "github.com/projectsveltos/libsveltos/lib/set"
-	"go.opentelemetry.io/otel/attribute"
 )
 
 type RequestingProfiles struct {
@@ -172,7 +170,6 @@ type instance struct {
 	profilePrerequisites map[corev1.ObjectReference]*libsveltosset.Set
 
 	profileToBeUpdated map[corev1.ObjectReference]bool
-	notifyCh           chan struct{}
 
 	// enabled indicates whether auto deployment of pre-requesities is enabled or not
 	enabled bool
@@ -198,7 +195,6 @@ func InitializeManagerInstance(ctx context.Context, c client.Client, enabled boo
 				profileClusterRequests: ProfileDeployments{},
 				profilePrerequisites:   make(map[corev1.ObjectReference]*libsveltosset.Set),
 				profileToBeUpdated:     make(map[corev1.ObjectReference]bool),
-				notifyCh:               make(chan struct{}, 1),
 				enabled:                enabled,
 			}
 
@@ -303,13 +299,6 @@ func (m *instance) UpdateDependencies(dependent *corev1.ObjectReference,
 		profilePrerequisite := prerequisites[i]
 		m.profilePrerequisites[*dependent].Insert(&profilePrerequisite)
 	}
-
-	if len(m.profileToBeUpdated) > 0 && m.notifyCh != nil {
-		select {
-		case m.notifyCh <- struct{}{}:
-		default:
-		}
-	}
 }
 
 // registerProfileClusterDependency records that a prerequisite needs to be deployed to a specific cluster
@@ -337,6 +326,13 @@ func (m *instance) registerProfileClusterDependency(prerequisite, cluster, depen
 	requestingProfiles.addDependent(dependent)
 	clusterDeployments.setRequestingProfiles(cluster, requestingProfiles)
 
+	if m.profileClusterRequests.hasProfile(prerequisite) {
+		l := logger.WithValues("prerequisite", fmt.Sprintf("%s/%s", prerequisite.Namespace, prerequisite.Name)).
+			WithValues("dependent", fmt.Sprintf("%s/%s", dependent.Namespace, dependent.Name)).
+			WithValues("cluster", fmt.Sprintf("%s:%s/%s", cluster.Kind, cluster.Namespace, cluster.Name))
+		l.V(logs.LogDebug).Info("add dependency")
+		m.profileToBeUpdated[*prerequisite] = true
+	}
 	m.profileClusterRequests.addProfile(prerequisite, clusterDeployments)
 }
 
@@ -419,30 +415,8 @@ func (m *instance) removeDependent(prerequisite, dependent *corev1.ObjectReferen
 	}
 }
 
-func calculateHashFromKeys(keys []corev1.ObjectReference) []byte {
-	if len(keys) == 0 {
-		return nil
-	}
-
-	sort.Sort(SortedCorev1ObjectReference(keys))
-
-	h := sha256.New()
-	for i := range keys {
-		k := &keys[i]
-		h.Write([]byte(k.APIVersion))
-		h.Write([]byte{0})
-		h.Write([]byte(k.Kind))
-		h.Write([]byte{0})
-		h.Write([]byte(k.Namespace))
-		h.Write([]byte{0})
-		h.Write([]byte(k.Name))
-		h.Write([]byte{0})
-	}
-	return h.Sum(nil)
-}
-
 func (m *instance) updateProfileInstance(ctx context.Context, c client.Client, profile *corev1.ObjectReference,
-	clusters []corev1.ObjectReference) error {
+	clusters ClusterDeployments) error {
 
 	if profile.Kind == configv1beta1.ProfileKind {
 		return m.updateProfile(ctx, c, profile, clusters)
@@ -451,8 +425,39 @@ func (m *instance) updateProfileInstance(ctx context.Context, c client.Client, p
 	return m.updateClusterProfile(ctx, c, profile, clusters)
 }
 
+func calculateHash(data map[corev1.ObjectReference]RequestingProfiles) []byte {
+	if len(data) == 0 {
+		return nil
+	}
+
+	h := sha256.New()
+	var config string
+
+	// 1. Extract all keys into a slice.
+	keys := make([]corev1.ObjectReference, 0, len(data))
+	for k := range data {
+		keys = append(keys, k)
+	}
+
+	sort.Sort(SortedCorev1ObjectReference(keys))
+
+	for k := range keys {
+		config += render.AsCode(k)
+	}
+
+	h.Write([]byte(config))
+	return h.Sum(nil)
+}
+
 func (m *instance) updateProfile(ctx context.Context, c client.Client, profile *corev1.ObjectReference,
-	clusters []corev1.ObjectReference) error {
+	clusters ClusterDeployments) error {
+
+	clusterRef := make([]corev1.ObjectReference, len(clusters.Clusters))
+	i := 0
+	for cluster := range clusters.Clusters {
+		clusterRef[i] = cluster
+		i++
+	}
 
 	currentProfile := &configv1beta1.Profile{}
 
@@ -468,17 +473,19 @@ func (m *instance) updateProfile(ctx context.Context, c client.Client, profile *
 		return nil
 	}
 
-	newHash := calculateHashFromKeys(clusters)
-	if bytes.Equal(currentProfile.Status.DependenciesHash, newHash) {
-		return nil
-	}
-
-	currentProfile.Status.DependenciesHash = newHash
+	currentProfile.Status.DependenciesHash = calculateHash(clusters.Clusters)
 	return c.Status().Update(ctx, currentProfile)
 }
 
 func (m *instance) updateClusterProfile(ctx context.Context, c client.Client, clusterProfile *corev1.ObjectReference,
-	clusters []corev1.ObjectReference) error {
+	clusters ClusterDeployments) error {
+
+	clusterRef := make([]corev1.ObjectReference, len(clusters.Clusters))
+	i := 0
+	for cluster := range clusters.Clusters {
+		clusterRef[i] = cluster
+		i++
+	}
 
 	currentClusterProfile := &configv1beta1.ClusterProfile{}
 
@@ -494,12 +501,7 @@ func (m *instance) updateClusterProfile(ctx context.Context, c client.Client, cl
 		return nil
 	}
 
-	newHash := calculateHashFromKeys(clusters)
-	if bytes.Equal(currentClusterProfile.Status.DependenciesHash, newHash) {
-		return nil
-	}
-
-	currentClusterProfile.Status.DependenciesHash = newHash
+	currentClusterProfile.Status.DependenciesHash = calculateHash(clusters.Clusters)
 	return c.Status().Update(ctx, currentClusterProfile)
 }
 
@@ -512,30 +514,13 @@ func (m *instance) updateProfiles(ctx context.Context, c client.Client, logger l
 		for profile := range m.profileToBeUpdated {
 			toUpdate = append(toUpdate, profile)
 		}
-		clustersByProfile := make(map[corev1.ObjectReference][]corev1.ObjectReference, len(toUpdate))
+		clustersByProfile := make(map[corev1.ObjectReference]ClusterDeployments, len(toUpdate))
 		for i := range toUpdate {
-			cd := m.profileClusterRequests.getClusterDeployments(&toUpdate[i])
-			keys := make([]corev1.ObjectReference, 0, len(cd.Clusters))
-			for k := range cd.Clusters {
-				keys = append(keys, k)
-			}
-			clustersByProfile[toUpdate[i]] = keys
+			clustersByProfile[toUpdate[i]] = m.profileClusterRequests.getClusterDeployments(&toUpdate[i])
 		}
 		m.chartMux.Unlock()
 
 		// Make API calls without holding the lock.
-		spCtx, sp := ctx, (func())(nil)
-		if len(toUpdate) > 0 {
-			var spanEnd func()
-			var sctx context.Context
-			var trSpan interface{ End(...interface{}) }
-			_ = trSpan
-			sctx, span := sveltosotel.StartSpan(ctx, "dependencymanager.update_profiles",
-				attribute.Int("sveltos.profiles_to_update", len(toUpdate)))
-			spCtx = sctx
-			spanEnd = func() { sveltosotel.EndSpan(span, nil) }
-			sp = spanEnd
-		}
 		succeeded := make([]corev1.ObjectReference, 0, len(toUpdate))
 		canceled := false
 		for i := range toUpdate {
@@ -550,22 +535,17 @@ func (m *instance) updateProfiles(ctx context.Context, c client.Client, logger l
 			profile := toUpdate[i]
 			clusters := clustersByProfile[profile]
 			logger.V(logs.LogDebug).Info(fmt.Sprintf("updating prerequestite profile %s/%s", profile.Namespace, profile.Name))
-			if err := m.updateProfileInstance(spCtx, c, &profile, clusters); err == nil {
+			if err := m.updateProfileInstance(ctx, c, &profile, clusters); err == nil {
 				succeeded = append(succeeded, profile)
 			}
 		}
-		if sp != nil {
-			sp()
-		}
 
 		// Remove successfully updated entries under the lock.
-		hasMore := false
 		if len(succeeded) > 0 {
 			m.chartMux.Lock()
 			for i := range succeeded {
 				delete(m.profileToBeUpdated, succeeded[i])
 			}
-			hasMore = len(m.profileToBeUpdated) > 0
 			m.chartMux.Unlock()
 		}
 
@@ -573,23 +553,16 @@ func (m *instance) updateProfiles(ctx context.Context, c client.Client, logger l
 			return
 		}
 
-		// If retries remain (failed updates), retry quickly rather than waiting 30s.
-		waitDuration := interval
-		if hasMore {
-			waitDuration = 200 * time.Millisecond
-		}
-
 		select {
 		case <-ctx.Done():
 			return
-		case <-m.notifyCh:
-		case <-time.After(waitDuration):
+		case <-time.After(interval):
 		}
 	}
 }
 
 func (m *instance) rebuildState(ctx context.Context, c client.Client, logger logr.Logger) {
-	const retryInterval = 50 * time.Millisecond
+	const retryInterval = 5 * time.Second
 	for {
 		if err := m.rebuildStateWithProfiles(ctx, c, logger); err != nil {
 			select {
@@ -611,13 +584,9 @@ func (m *instance) rebuildState(ctx context.Context, c client.Client, logger log
 	}
 
 	for profile := range m.profileToBeUpdated {
-		cd := m.profileClusterRequests.getClusterDeployments(&profile)
-		keys := make([]corev1.ObjectReference, 0, len(cd.Clusters))
-		for k := range cd.Clusters {
-			keys = append(keys, k)
-		}
+		clusters := m.profileClusterRequests.getClusterDeployments(&profile)
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("updating prerequestite profile %s/%s", profile.Namespace, profile.Name))
-		err := m.updateProfileInstance(ctx, c, &profile, keys)
+		err := m.updateProfileInstance(ctx, c, &profile, clusters)
 		if err == nil {
 			delete(m.profileToBeUpdated, profile)
 		}
