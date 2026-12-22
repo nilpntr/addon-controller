@@ -275,6 +275,7 @@ var (
 	DeployDriftDetectionManagerInCluster             = deployDriftDetectionManagerInCluster
 	DeployDriftDetectionManagerInManagedCluster      = deployDriftDetectionManagerInManagedCluster
 	UpdateDeployedGroupVersionKind                   = updateDeployedGroupVersionKind
+	MergePrevDeployedGVKs                            = mergePrevDeployedGVKs
 	DeployDriftDetectionManagerInManagementCluster   = deployDriftDetectionManagerInManagementCluster
 	GetDriftDetectionManagerLabels                   = getDriftDetectionManagerLabels
 	RemoveDriftDetectionManagerFromManagementCluster = removeDriftDetectionManagerFromManagementCluster

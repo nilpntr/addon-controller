@@ -176,7 +176,8 @@ func processKustomizeDeployment(ctx context.Context, remoteRestConfig *rest.Conf
 	wasProvisioned := prevProvisioned || (prevFeatureSummary != nil && prevFeatureSummary.Status == libsveltosv1beta1.FeatureStatusProvisioned)
 
 	var gvkErr error
-	clusterSummary, gvkErr = updateDeployedGroupVersionKind(ctx, clusterSummary, libsveltosv1beta1.FeatureKustomize,
+	var beforeGVKs []schema.GroupVersionKind
+	clusterSummary, beforeGVKs, gvkErr = updateDeployedGroupVersionKindWithPrev(ctx, clusterSummary, libsveltosv1beta1.FeatureKustomize,
 		localResourceReports, remoteResourceReports, logger)
 	if gvkErr != nil {
 		return gvkErr
@@ -191,6 +192,7 @@ func processKustomizeDeployment(ctx context.Context, remoteRestConfig *rest.Conf
 	var (
 		prevLocal, prevRemote []configv1beta1.DeployedResource
 		hasPrevCC             bool
+		prevCleanPass         bool
 	)
 
 	remoteDeployed := make([]libsveltosv1beta1.Resource, len(remoteResourceReports))
@@ -217,7 +219,7 @@ func processKustomizeDeployment(ctx context.Context, remoteRestConfig *rest.Conf
 
 		// TODO: track resource deployed in the management cluster
 		clean := !clusterSummary.DeletionTimestamp.IsZero()
-		prevCleanPass := hasCleanDeployMarker(clusterSummary.Namespace, clusterSummary.Name, featureHandler.id)
+		prevCleanPass = hasCleanDeployMarker(clusterSummary.Namespace, clusterSummary.Name, featureHandler.id)
 		clearCleanDeployMarker(clusterSummary.Namespace, clusterSummary.Name, featureHandler.id)
 		var prevResources []configv1beta1.DeployedResource
 		prevResources, hasPrevCC, err = clusterops.UpdateClusterConfigurationReturningPrev(ctx, c, isDryRun, clean,
@@ -244,6 +246,15 @@ func processKustomizeDeployment(ctx context.Context, remoteRestConfig *rest.Conf
 	// all resources might be considered stale at this time.
 	if deployError != nil {
 		return deployError
+	}
+
+	prevGVKs = mergePrevDeployedGVKs(prevGVKs, beforeGVKs, prevLocal, prevRemote)
+	if len(prevGVKs) == 0 && !prevCleanPass && len(localResourceReports)+len(remoteResourceReports) == 0 {
+		liveCS := &configv1beta1.ClusterSummary{}
+		if liveErr := liveReaderFor(c).Get(ctx,
+			types.NamespacedName{Namespace: clusterSummary.Namespace, Name: clusterSummary.Name}, liveCS); liveErr == nil {
+			prevGVKs = getDeployedGroupVersionKinds(liveCS, libsveltosv1beta1.FeatureKustomize)
+		}
 	}
 
 	// Agent in the managed cluster will take care of this for SveltosClusters in pull mode. We still need to
@@ -412,9 +423,11 @@ func undeployKustomizeRefs(ctx context.Context, c client.Client,
 
 	logger.V(logs.LogDebug).Info("undeployKustomizeRefs")
 
-	// Undeploy from management cluster only if local resources were ever deployed.
+	// Undeploy from management cluster when local resources may exist, or whenever the
+	// feature was not cleanly Provisioned (so a failed local cleanup before deletion cannot orphan).
 	profileRef, _ := configv1beta1.GetProfileRef(clusterSummary)
-	if hasLocalDeployedResources(ctx, c, clusterSummary, profileRef, libsveltosv1beta1.FeatureKustomize, nil) {
+	directUndeployAllowed, _ := o.HandlerOptions[directUndeployAllowedOption].(bool)
+	if !directUndeployAllowed || hasLocalDeployedResources(ctx, c, clusterSummary, profileRef, libsveltosv1beta1.FeatureKustomize, nil) {
 		_, err = undeployStaleResources(ctx, true, getManagementClusterConfig(), c, libsveltosv1beta1.FeatureKustomize,
 			clusterSummary, getDeployedGroupVersionKinds(clusterSummary, libsveltosv1beta1.FeatureKustomize),
 			map[string]libsveltosv1beta1.Resource{}, logger)
@@ -429,7 +442,6 @@ func undeployKustomizeRefs(ctx context.Context, c client.Client,
 			return err
 		}
 	} else {
-		directUndeployAllowed, _ := o.HandlerOptions[directUndeployAllowedOption].(bool)
 		err = pushModeUndeployResources(ctx, c, clusterSummary, libsveltosv1beta1.FeatureKustomize, directUndeployAllowed, logger)
 		if err != nil {
 			return err

@@ -146,6 +146,8 @@ func postProcessDeployedResources(ctx context.Context, remoteRestConfig *rest.Co
 	var (
 		prevLocal, prevRemote []configv1beta1.DeployedResource
 		hasPrevCC             bool
+		prevCleanPass         bool
+		beforeGVKs            []schema.GroupVersionKind
 	)
 
 	remoteDeployed := make([]libsveltosv1beta1.Resource, len(remoteResourceReports))
@@ -172,7 +174,7 @@ func postProcessDeployedResources(ctx context.Context, remoteRestConfig *rest.Co
 		}
 
 		clean := !clusterSummary.DeletionTimestamp.IsZero()
-		prevCleanPass := hasCleanDeployMarker(clusterSummary.Namespace, clusterSummary.Name, featureHandler.id)
+		prevCleanPass = hasCleanDeployMarker(clusterSummary.Namespace, clusterSummary.Name, featureHandler.id)
 		clearCleanDeployMarker(clusterSummary.Namespace, clusterSummary.Name, featureHandler.id)
 		// If SveltosCluster is in pull mode, once the agent has deployed the resources, as soon as the addon controller
 		// sees the status as provisioned, will update the ClusterConfiguration.
@@ -211,7 +213,7 @@ func postProcessDeployedResources(ctx context.Context, remoteRestConfig *rest.Co
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			updatedCS, gvkErr = updateDeployedGroupVersionKind(ctx, clusterSummary, libsveltosv1beta1.FeatureResources,
+			updatedCS, beforeGVKs, gvkErr = updateDeployedGroupVersionKindWithPrev(ctx, clusterSummary, libsveltosv1beta1.FeatureResources,
 				localResourceReports, remoteResourceReports, logger)
 		}()
 		go func() {
@@ -229,7 +231,7 @@ func postProcessDeployedResources(ctx context.Context, remoteRestConfig *rest.Co
 	} else {
 		// Irrespective of error, update deployed gvks. Otherwise cleanup won't happen in case
 		var gvkErr error
-		clusterSummary, gvkErr = updateDeployedGroupVersionKind(ctx, clusterSummary, libsveltosv1beta1.FeatureResources,
+		clusterSummary, beforeGVKs, gvkErr = updateDeployedGroupVersionKindWithPrev(ctx, clusterSummary, libsveltosv1beta1.FeatureResources,
 			localResourceReports, remoteResourceReports, logger)
 		if gvkErr != nil {
 			return gvkErr
@@ -244,6 +246,15 @@ func postProcessDeployedResources(ctx context.Context, remoteRestConfig *rest.Co
 	if deployError != nil {
 		return persistResourceReportsOnError(ctx, c, clusterSummary, isPullMode, remoteResourceReports,
 			featureHandler.id, deployError)
+	}
+
+	prevGVKs = mergePrevDeployedGVKs(prevGVKs, beforeGVKs, prevLocal, prevRemote)
+	if len(prevGVKs) == 0 && !prevCleanPass && len(localResourceReports)+len(remoteResourceReports) == 0 {
+		liveCS := &configv1beta1.ClusterSummary{}
+		if liveErr := liveReaderFor(c).Get(ctx,
+			types.NamespacedName{Namespace: clusterSummary.Namespace, Name: clusterSummary.Name}, liveCS); liveErr == nil {
+			prevGVKs = getDeployedGroupVersionKinds(liveCS, libsveltosv1beta1.FeatureResources)
+		}
 	}
 
 	// Agent in the managed cluster will take care of this for SveltosClusters in pull mode. We still need to
@@ -543,10 +554,12 @@ func undeployResources(ctx context.Context, c client.Client,
 		return err
 	}
 
-	// Undeploy from management cluster only if local resources were ever deployed.
+	// Undeploy from management cluster when local resources may exist, or whenever the
+	// feature was not cleanly Provisioned (so a failed local cleanup before deletion cannot orphan).
 	var localUndeployErr error
 	profileRef, _ := configv1beta1.GetProfileRef(clusterSummary)
-	if hasLocalDeployedResources(ctx, c, clusterSummary, profileRef, libsveltosv1beta1.FeatureResources, nil) {
+	directUndeployAllowed, _ := o.HandlerOptions[directUndeployAllowedOption].(bool)
+	if !directUndeployAllowed || hasLocalDeployedResources(ctx, c, clusterSummary, profileRef, libsveltosv1beta1.FeatureResources, nil) {
 		_, localUndeployErr = undeployStaleResources(ctx, true, getManagementClusterConfig(), c, libsveltosv1beta1.FeatureResources,
 			clusterSummary, getDeployedGroupVersionKinds(clusterSummary, libsveltosv1beta1.FeatureResources),
 			map[string]libsveltosv1beta1.Resource{}, logger)
@@ -559,7 +572,6 @@ func undeployResources(ctx context.Context, c client.Client,
 			return combinedErr
 		}
 	} else {
-		directUndeployAllowed, _ := o.HandlerOptions[directUndeployAllowedOption].(bool)
 		err = pushModeUndeployResources(ctx, c, clusterSummary, libsveltosv1beta1.FeatureResources, directUndeployAllowed, logger)
 		combinedErr := errors.Join(localUndeployErr, err)
 		if combinedErr != nil {

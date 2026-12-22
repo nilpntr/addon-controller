@@ -154,12 +154,23 @@ func (d *FastDeployer) SetOnComplete(cb CompletionCallback) {
 }
 
 func (d *FastDeployer) fireOnComplete(req *requestParams, err error) {
+	if isSkipOnComplete(req.handlerOptions) {
+		return
+	}
 	d.onCompleteMu.RLock()
 	cb := d.onComplete
 	d.onCompleteMu.RUnlock()
 	if cb != nil {
 		cb(req.clusterNamespace, req.clusterName, req.applicant, req.featureID, req.clusterType, req.cleanup, err)
 	}
+}
+
+func isSkipOnComplete(o deployer.Options) bool {
+	if o.HandlerOptions == nil {
+		return false
+	}
+	v, _ := o.HandlerOptions[SkipOnCompleteOption].(bool)
+	return v
 }
 
 func (d *FastDeployer) RegisterFeatureID(featureID string) error {
@@ -260,6 +271,10 @@ const (
 	// bypasses in-flight same-hash deduplication so drift-triggered or dry-run
 	// redeploys are always queued to run again after the current execution completes.
 	ForceRedeployOption = "fastdeployer.forceRedeploy"
+	// SkipOnCompleteOption, when set to true in deployer.Options.HandlerOptions,
+	// suppresses the OnComplete wakeup callback for that request (used in pull mode,
+	// where the worker only stages a ConfigurationGroup for the remote agent to apply).
+	SkipOnCompleteOption = "fastdeployer.skipOnComplete"
 )
 
 func isForceRedeploy(o deployer.Options) bool {

@@ -49,7 +49,8 @@ func NewClusterSummaryScope(params *ClusterSummaryScopeParams) (*ClusterSummaryS
 		return nil, errors.New("failed to generate new scope from nil ClusterSummary")
 	}
 
-	helper, err := patch.NewHelper(params.ClusterSummary, params.Client)
+	rvClient := &rvCapturingClient{Client: params.Client}
+	helper, err := patch.NewHelper(params.ClusterSummary, rvClient)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to init patch helper")
 	}
@@ -57,6 +58,7 @@ func NewClusterSummaryScope(params *ClusterSummaryScopeParams) (*ClusterSummaryS
 	return &ClusterSummaryScope{
 		Logger:         params.Logger,
 		client:         params.Client,
+		rvClient:       rvClient,
 		Profile:        params.Profile,
 		ClusterSummary: params.ClusterSummary,
 		patchHelper:    helper,
@@ -68,6 +70,7 @@ func NewClusterSummaryScope(params *ClusterSummaryScopeParams) (*ClusterSummaryS
 type ClusterSummaryScope struct {
 	logr.Logger
 	client         client.Client
+	rvClient       *rvCapturingClient
 	patchHelper    *patch.Helper
 	Profile        client.Object
 	ClusterSummary *configv1beta1.ClusterSummary
@@ -76,6 +79,55 @@ type ClusterSummaryScope struct {
 	// stagedReferences holds, per feature, the ReferenceHashes computed together with a configuration hash
 	// but not yet recorded in the status. See StageReferenceHashes.
 	stagedReferences map[libsveltosv1beta1.FeatureID]stagedReferenceHashes
+}
+
+// rvCapturingClient wraps a client.Client passed to patch.NewHelper so we can record
+// the ResourceVersion returned by the apiserver on Patch/Status().Patch, because
+// cluster-api's patch.Helper patches a deepcopy and does not copy the updated RV back.
+type rvCapturingClient struct {
+	client.Client
+	lastRV string
+}
+
+func (c *rvCapturingClient) Patch(ctx context.Context, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+	if err := c.Client.Patch(ctx, obj, p, opts...); err != nil {
+		return err
+	}
+	if rv := obj.GetResourceVersion(); rv != "" {
+		c.lastRV = rv
+	}
+	return nil
+}
+
+func (c *rvCapturingClient) Status() client.SubResourceWriter {
+	return &rvCapturingStatusWriter{
+		SubResourceWriter: c.Client.Status(),
+		parent:            c,
+	}
+}
+
+type rvCapturingStatusWriter struct {
+	client.SubResourceWriter
+	parent *rvCapturingClient
+}
+
+func (w *rvCapturingStatusWriter) Patch(ctx context.Context, obj client.Object, p client.Patch, opts ...client.SubResourcePatchOption) error {
+	if err := w.SubResourceWriter.Patch(ctx, obj, p, opts...); err != nil {
+		return err
+	}
+	if rv := obj.GetResourceVersion(); rv != "" {
+		w.parent.lastRV = rv
+	}
+	return nil
+}
+
+// LastPatchedResourceVersion returns the highest ResourceVersion observed from a
+// successful patch issued through this scope, falling back to ClusterSummary.ResourceVersion.
+func (s *ClusterSummaryScope) LastPatchedResourceVersion() string {
+	if s.rvClient != nil && s.rvClient.lastRV != "" {
+		return s.rvClient.lastRV
+	}
+	return s.ClusterSummary.ResourceVersion
 }
 
 // stagedReferenceHashes are the ReferenceHashes computed together with hash

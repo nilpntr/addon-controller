@@ -519,7 +519,7 @@ func (r *ClusterSummaryReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			}
 			reterr = err
 		} else {
-			r.recordWrittenRV(req.NamespacedName, clusterSummary.ResourceVersion)
+			r.recordWrittenRV(req.NamespacedName, clusterSummaryScope.LastPatchedResourceVersion())
 			r.requeueWaitingClusterSummaries(ctx, clusterSummary, wasProvisioned, logger)
 		}
 	}()
@@ -2367,7 +2367,7 @@ func (r *ClusterSummaryReconciler) refreshInternalState(ctx context.Context,
 
 	switch clusterSummaryScope.ClusterSummary.Spec.ClusterType {
 	case libsveltosv1beta1.ClusterTypeSveltos:
-		clusterInfo.Kind = string(libsveltosv1beta1.ClusterTypeSveltos)
+		clusterInfo.Kind = libsveltosv1beta1.SveltosClusterKind
 		clusterInfo.APIVersion = libsveltosv1beta1.GroupVersion.String()
 	case libsveltosv1beta1.ClusterTypeCapi:
 		clusterInfo.Kind = clusterKind
@@ -2375,7 +2375,7 @@ func (r *ClusterSummaryReconciler) refreshInternalState(ctx context.Context,
 	}
 
 	clusterSummaryInfo := corev1.ObjectReference{APIVersion: configv1beta1.GroupVersion.String(),
-		Kind: configv1beta1.ClusterProfileKind, Namespace: clusterSummaryScope.Namespace(),
+		Kind: configv1beta1.ClusterSummaryKind, Namespace: clusterSummaryScope.Namespace(),
 		Name: clusterSummaryScope.Name()}
 
 	r.PolicyMux.Lock()

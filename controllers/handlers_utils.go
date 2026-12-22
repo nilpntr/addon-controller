@@ -1034,20 +1034,24 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 			}
 			wg.Wait()
 
+			var firstFatalErr error
 			for i := range results {
 				res := &results[i]
 				reports = append(reports, res.reports...)
 				conflictErrorMsg += res.conflictMsg
 				errorMsg += res.errMsg
-				if res.fatalErr != nil {
-					if conflictErrorMsg != "" {
-						var ce *deployer.ConflictError
-						if errors.As(res.fatalErr, &ce) {
-							return reports, deployer.NewConflictError(conflictErrorMsg)
-						}
-					}
-					return reports, res.fatalErr
+				if res.fatalErr != nil && firstFatalErr == nil {
+					firstFatalErr = res.fatalErr
 				}
+			}
+			if firstFatalErr != nil {
+				if conflictErrorMsg != "" {
+					var ce *deployer.ConflictError
+					if errors.As(firstFatalErr, &ce) {
+						return reports, deployer.NewConflictError(conflictErrorMsg)
+					}
+				}
+				return reports, firstFatalErr
 			}
 		}
 	}
@@ -2622,18 +2626,31 @@ func updateDeployedGroupVersionKind(ctx context.Context, clusterSummary *configv
 	featureID libsveltosv1beta1.FeatureID, localResourceReports, remoteResourceReports []libsveltosv1beta1.ResourceReport,
 	logger logr.Logger) (*configv1beta1.ClusterSummary, error) {
 
+	updated, _, err := updateDeployedGroupVersionKindWithPrev(ctx, clusterSummary, featureID,
+		localResourceReports, remoteResourceReports, logger)
+	return updated, err
+}
+
+// updateDeployedGroupVersionKindWithPrev updates ClusterSummary Status.DeployedGVKs and also
+// returns the pre-update GVKs observed on the object before appending new ones (reflecting a
+// live read whenever an optimistic-lock conflict triggered a retry).
+func updateDeployedGroupVersionKindWithPrev(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
+	featureID libsveltosv1beta1.FeatureID, localResourceReports, remoteResourceReports []libsveltosv1beta1.ResourceReport,
+	logger logr.Logger) (*configv1beta1.ClusterSummary, []schema.GroupVersionKind, error) {
+
 	logger.V(logs.LogDebug).Info("update status with deployed GroupVersionKinds")
 	reports := make([]libsveltosv1beta1.ResourceReport, 0, len(localResourceReports)+len(remoteResourceReports))
 	reports = append(reports, localResourceReports...)
 	reports = append(reports, remoteResourceReports...)
 
 	if len(reports) == 0 {
-		return clusterSummary, nil
+		return clusterSummary, getDeployedGroupVersionKinds(clusterSummary, featureID), nil
 	}
 
 	c := getManagementClusterClient()
 
 	currentClusterSummary := &configv1beta1.ClusterSummary{}
+	var beforeGVKs []schema.GroupVersionKind
 	attempt := 0
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		reader := client.Reader(c)
@@ -2648,6 +2665,8 @@ func updateDeployedGroupVersionKind(ctx context.Context, clusterSummary *configv
 		if err != nil {
 			return err
 		}
+
+		beforeGVKs = getDeployedGroupVersionKinds(currentClusterSummary, featureID)
 
 		gvks := make([]schema.GroupVersionKind, 0)
 		gvkMap := make(map[schema.GroupVersionKind]bool)
@@ -2682,7 +2701,40 @@ func updateDeployedGroupVersionKind(ctx context.Context, clusterSummary *configv
 			client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 	})
 
-	return currentClusterSummary, err
+	return currentClusterSummary, beforeGVKs, err
+}
+
+// mergePrevDeployedGVKs merges GVKs discovered from live ClusterSummary reads and
+// previous ClusterConfiguration entries so a stale informer snapshot of DeployedGVKs
+// never skips stale-resource cleanup.
+func mergePrevDeployedGVKs(base, extra []schema.GroupVersionKind,
+	prevLocal, prevRemote []configv1beta1.DeployedResource) []schema.GroupVersionKind {
+
+	seen := make(map[schema.GroupVersionKind]struct{}, len(base)+len(extra))
+	out := make([]schema.GroupVersionKind, 0, len(base)+len(extra))
+	add := func(gvk schema.GroupVersionKind) {
+		if gvk.Kind == "" || gvk.Version == "" {
+			return
+		}
+		if _, ok := seen[gvk]; ok {
+			return
+		}
+		seen[gvk] = struct{}{}
+		out = append(out, gvk)
+	}
+	for _, g := range base {
+		add(g)
+	}
+	for _, g := range extra {
+		add(g)
+	}
+	for i := range prevLocal {
+		add(schema.GroupVersionKind{Group: prevLocal[i].Group, Version: prevLocal[i].Version, Kind: prevLocal[i].Kind})
+	}
+	for i := range prevRemote {
+		add(schema.GroupVersionKind{Group: prevRemote[i].Group, Version: prevRemote[i].Version, Kind: prevRemote[i].Kind})
+	}
+	return out
 }
 
 // appendDeployedGroupVersionKinds appends the list of deployed GroupVersionKinds to current list

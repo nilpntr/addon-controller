@@ -168,7 +168,10 @@ func (r *ClusterSummaryReconciler) requeueClusterSummaryForReference(
 
 	logger = logger.WithValues("key", fmt.Sprintf("%s", key))
 
-	consumers := r.getReferenceMapForEntry(&key).Items()
+	var consumers []corev1.ObjectReference
+	if set, ok := r.ReferenceMap[key]; ok && set != nil {
+		consumers = set.Items()
+	}
 	r.PolicyMux.Unlock()
 
 	requests := make([]ctrl.Request, 0, len(consumers))

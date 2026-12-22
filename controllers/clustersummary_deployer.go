@@ -267,6 +267,9 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 			}
 		}
 		if *deployerStatus == libsveltosv1beta1.FeatureStatusProvisioning {
+			if isPullMode {
+				return errors.New("feature is still being provisioned")
+			}
 			return newAsyncPendingError("feature is still being provisioned")
 		}
 	} else {
@@ -292,6 +295,9 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 	if clusterSummaryScope.IsContinuousWithDriftDetection() || clusterSummaryScope.IsDryRunSync() {
 		options.HandlerOptions[fastdeployer.ForceRedeployOption] = true
 	}
+	if isPullMode {
+		options.HandlerOptions[fastdeployer.SkipOnCompleteOption] = true
+	}
 	logger.V(logs.LogDebug).Info("queueing request to deploy")
 	if err := r.Deployer.Deploy(ctx, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 		clusterSummary.Name, string(f.id), clusterSummary.Spec.ClusterType, false,
@@ -300,6 +306,9 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 		return err
 	}
 
+	if isPullMode {
+		return errors.New("request is queued")
+	}
 	return newAsyncPendingError("request is queued")
 }
 
@@ -353,6 +362,13 @@ func (r *ClusterSummaryReconciler) handleDeployerError(deployerError error, clus
 	if r.maxNumberOfConsecutiveFailureReached(clusterSummaryScope, f, logger) {
 		r.markMaxConsecutiveFailuresReached(clusterSummaryScope, f, currentHash, logger)
 		return true, nil
+	}
+
+	// When MaxConsecutiveFailures is configured, return the error so the controller
+	// paces retries through normal requeue backoff instead of burning the retry budget
+	// immediately in the same reconcile.
+	if clusterSummary.Spec.ClusterProfileSpec.MaxConsecutiveFailures != nil {
+		return true, deployerError
 	}
 
 	return false, deployerError
@@ -494,6 +510,7 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeatureInPullMode(ctx context
 	if clusterSummaryScope.IsContinuousWithDriftDetection() || clusterSummaryScope.IsDryRunSync() {
 		options.HandlerOptions[fastdeployer.ForceRedeployOption] = true
 	}
+	options.HandlerOptions[fastdeployer.SkipOnCompleteOption] = true
 
 	logger.V(logs.LogDebug).Info("queueing request to deploy")
 	if err := r.Deployer.Deploy(ctx, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
@@ -801,11 +818,11 @@ func (r *ClusterSummaryReconciler) processUndeployResultInPullMode(ctx context.C
 	logger.V(logs.LogDebug).Info("queueing request to un-deploy")
 	if err := r.Deployer.Deploy(ctx, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 		clusterSummary.Name, string(f.id), clusterSummary.Spec.ClusterType, true, genericUndeploy, programDuration,
-		deployer.Options{}); err != nil {
+		deployer.Options{HandlerOptions: map[string]any{fastdeployer.SkipOnCompleteOption: true}}); err != nil {
 		return err
 	}
 
-	return newAsyncPendingError("cleanup request is queued")
+	return fmt.Errorf("cleanup request is queued")
 }
 
 func genericUndeploy(ctx context.Context, c client.Client,
