@@ -87,8 +87,9 @@ const (
 
 	deploymentTypeAnnotation     = "projectsveltos.io/deploymenttype"
 	subresourcesAnnotation       = "projectsveltos.io/subresources"
-	pathAnnotation               = "path"
-	customResourceDefinitionKind = "CustomResourceDefinition"
+	pathAnnotation                = "path"
+	customResourceDefinitionKind  = "CustomResourceDefinition"
+	optimisticSSAConflictCooldown = 5 * time.Minute
 )
 
 type referencedObject struct {
@@ -688,8 +689,11 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 		refNS := referencedObject.Namespace
 		refName := referencedObject.Name
 
-		if canOptimisticSSA && !cacheEntry.IsAppliedCoolingDown(stateKey) {
-			if prev, ok := cacheEntry.GetAppliedState(stateKey); ok &&
+		hasPrevApplied := false
+		if canOptimisticSSA && !cacheEntry.IsAppliedCoolingDown(stateKey) && policy.GetName() != "" {
+			prev, hasPrev := cacheEntry.GetAppliedState(stateKey)
+			hasPrevApplied = hasPrev
+			isWarmUpdate := hasPrev &&
 				prev.ResourceVersion != "" &&
 				prev.OwnerKind == ownerKind &&
 				prev.OwnerNamespace == ownerNS &&
@@ -697,9 +701,20 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 				prev.OwnerUID == ownerUID &&
 				prev.RefKind == refKind &&
 				prev.RefNamespace == refNS &&
-				prev.RefName == refName {
+				prev.RefName == refName
 
-				deployer.AddMetadata(policy, prev.ResourceVersion, profile,
+			// Either a 1-RTT warm RV-guarded update (using the last server-confirmed RV) or a
+			// 1-RTT create-only SSA attempt (resourceVersion="1" creates with 201 if absent,
+			// or rejects untouched with 409 Conflict if any object already exists).
+			targetRV := ""
+			if isWarmUpdate {
+				targetRV = prev.ResourceVersion
+			} else if !hasPrev {
+				targetRV = "1"
+			}
+
+			if targetRV != "" {
+				deployer.AddMetadata(policy, targetRV, profile,
 					clusterSummary.Spec.ClusterProfileSpec.ExtraLabels, clusterSummary.Spec.ClusterProfileSpec.ExtraAnnotations)
 				addStaleResourceScopingAnnotations(policy, deployingToMgmtCluster, clusterSummary)
 
@@ -719,10 +734,12 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 						})
 						if policy.GetKind() == namespaceKind {
 							cacheEntry.MarkNamespaceKnown(policy.GetName())
+						} else if policy.GetNamespace() != "" && mapping.Scope.Name() == meta.RESTScopeNameNamespace {
+							cacheEntry.MarkNamespaceKnown(policy.GetNamespace())
 						}
 						resource.LastAppliedTime = &metav1.Time{Time: time.Now()}
 						action := string(libsveltosv1beta1.NoResourceAction)
-						if updatedUID != prev.UID {
+						if !isWarmUpdate || updatedUID != prev.UID {
 							action = string(libsveltosv1beta1.CreateResourceAction)
 						} else if policyHash != prev.PolicyHash {
 							action = string(libsveltosv1beta1.UpdateResourceAction)
@@ -733,8 +750,8 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 						})
 						return res
 					} else {
-						if apierrors.IsConflict(patchErr) {
-							cacheEntry.RecordAppliedConflict(stateKey, 5*time.Minute)
+						if isWarmUpdate && apierrors.IsConflict(patchErr) {
+							cacheEntry.RecordAppliedConflict(stateKey, optimisticSSAConflictCooldown)
 						} else {
 							cacheEntry.ForgetAppliedState(stateKey)
 						}
@@ -766,6 +783,9 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 		if err != nil {
 			var conflictErr *deployer.ConflictError
 			if errors.As(err, &conflictErr) {
+				if !hasPrevApplied {
+					cacheEntry.RecordAppliedConflict(stateKey, optimisticSSAConflictCooldown)
+				}
 				conflictResourceReport := deployer.GenerateConflictResourceReport(ctx, dr, resource)
 				if clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun {
 					res.reports = append(res.reports, *conflictResourceReport)

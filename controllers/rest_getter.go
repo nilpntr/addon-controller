@@ -83,11 +83,31 @@ func (r *restConfigGetter) ToDiscoveryClient() (discovery.CachedDiscoveryInterfa
 }
 
 func (r *restConfigGetter) newDiscoveryClient() (discovery.CachedDiscoveryInterface, error) {
-	dc, _, err := k8scache.GetDiscoveryAndMapper(r.config)
+	entry, err := k8scache.Default().Get(r.config)
 	if err != nil {
 		return nil, err
 	}
-	return dc, nil
+	return &helmDiscoveryClient{
+		CachedDiscoveryInterface: entry.CachedDiscovery,
+		entry:                    entry,
+	}, nil
+}
+
+// helmDiscoveryClient wraps the shared k8scache discovery client so Helm's
+// Invalidate() calls route through Entry.ResetDiscovery() (throttled and
+// keeping Helm Capabilities synchronized) instead of unconditionally wiping
+// the shared discovery cache for concurrent workers.
+type helmDiscoveryClient struct {
+	discovery.CachedDiscoveryInterface
+	entry *k8scache.Entry
+}
+
+func (h *helmDiscoveryClient) Invalidate() {
+	if h.entry != nil {
+		h.entry.ResetDiscovery()
+		return
+	}
+	h.CachedDiscoveryInterface.Invalidate()
 }
 
 // ToRESTMapper returns the cached mapper backed by the same discovery client ToDiscoveryClient returns,

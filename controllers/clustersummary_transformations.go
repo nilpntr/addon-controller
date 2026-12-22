@@ -234,6 +234,7 @@ func (r *ClusterSummaryReconciler) requeueClusterSummaryForACluster(
 		cacheMgr := clustercache.GetManager()
 		cacheMgr.RemoveCluster(cluster.GetNamespace(), cluster.GetName(), clusterType)
 		clearRemoteReloaderAbsentForCluster(cluster.GetNamespace(), cluster.GetName(), clusterType)
+		forgetDriftManagerFingerprint(cluster.GetNamespace(), cluster.GetName(), clusterType)
 	}
 
 	r.PolicyMux.Lock()

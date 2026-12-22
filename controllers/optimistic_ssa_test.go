@@ -352,14 +352,14 @@ func TestDeployUnstructuredOptimisticSSAFastPath(t *testing.T) {
 		}}}
 	}
 
-	// 1. Cold deploy: slow path (1 GET + 1 PATCH) populates appliedStates.
+	// 1. Cold deploy: 1-RTT create-only SSA (resourceVersion="1" -> 0 GETs + 1 PATCH) populates appliedStates.
 	reps, err := deployUnstructured(ctx, false, cfg, destClient, makeObj("v1"), ref1,
 		100, false, false, libsveltosv1beta1.FeatureResources, csA, nil, logger)
-	if err != nil || len(reps) != 1 {
-		t.Fatalf("cold deploy failed: reps=%d err=%v", len(reps), err)
+	if err != nil || len(reps) != 1 || reps[0].Action != string(libsveltosv1beta1.CreateResourceAction) {
+		t.Fatalf("cold deploy failed: reps=%+v err=%v", reps, err)
 	}
-	if counter.getCM.Load() != 1 || counter.patchCM.Load() != 1 {
-		t.Fatalf("expected 1 GET + 1 PATCH on cold deploy, got GET=%d PATCH=%d", counter.getCM.Load(), counter.patchCM.Load())
+	if counter.getCM.Load() != 0 || counter.patchCM.Load() != 1 {
+		t.Fatalf("expected 0 GET + 1 PATCH on 1-RTT cold create, got GET=%d PATCH=%d", counter.getCM.Load(), counter.patchCM.Load())
 	}
 
 	// 2. Steady-state update by same owner+ref: 1-RTT fast path (0 additional GETs + 1 PATCH)!

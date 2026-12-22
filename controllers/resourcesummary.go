@@ -16,10 +16,13 @@ package controllers
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
@@ -63,7 +66,10 @@ const (
 	driftDetectionClusterNameLabel      = "cluster-name"
 	driftDetectionClusterTypeLabel      = "cluster-type"
 	driftDetectionFeatureLabelKey       = "feature"
-	driftDetectionFeatureLabelValue     = "drift-detection"
+
+	driftManagerFingerprintTTL      = 5 * time.Minute
+	driftManagerCacheMaxEntries     = 2048
+	driftDetectionFeatureLabelValue = "drift-detection"
 )
 
 const (
@@ -111,6 +117,86 @@ func getDriftDetectionNamespaceInMgmtCluster(sveltosNamespace string) string {
 	return sveltosNamespace
 }
 
+type driftManagerCacheKey struct {
+	clusterType        libsveltosv1beta1.ClusterType
+	clusterNamespace   string
+	clusterName        string
+	startInMgmtCluster bool
+}
+
+type driftManagerCacheEntry struct {
+	fingerprint [32]byte
+	expiresAt   time.Time
+}
+
+var (
+	driftManagerCacheMu sync.RWMutex
+	driftManagerCache   = map[driftManagerCacheKey]driftManagerCacheEntry{}
+)
+
+func computeDriftManagerFingerprint(startInMgmtCluster, grouped bool, shardKey, sveltosNS, registry string,
+	watchNamespaces []string, patches []libsveltosv1beta1.Patch, targetIdentity [32]byte) [32]byte {
+
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%v|%v|%s|%s|%s|", startInMgmtCluster, grouped, shardKey, sveltosNS, registry)
+	_, _ = h.Write(targetIdentity[:])
+	for _, ns := range watchNamespaces {
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(ns))
+	}
+	if len(patches) > 0 {
+		if b, err := json.Marshal(patches); err == nil {
+			_, _ = h.Write([]byte{1})
+			_, _ = h.Write(b)
+		}
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func isDriftManagerFingerprintFresh(key driftManagerCacheKey, fp [32]byte) bool {
+	driftManagerCacheMu.RLock()
+	entry, ok := driftManagerCache[key]
+	driftManagerCacheMu.RUnlock()
+	return ok && entry.fingerprint == fp && time.Now().Before(entry.expiresAt)
+}
+
+func recordDriftManagerFingerprint(key driftManagerCacheKey, fp [32]byte) {
+	driftManagerCacheMu.Lock()
+	if len(driftManagerCache) >= driftManagerCacheMaxEntries {
+		clear(driftManagerCache)
+	}
+	driftManagerCache[key] = driftManagerCacheEntry{
+		fingerprint: fp,
+		expiresAt:   time.Now().Add(driftManagerFingerprintTTL),
+	}
+	driftManagerCacheMu.Unlock()
+}
+
+func forgetDriftManagerFingerprint(clusterNamespace, clusterName string, clusterType libsveltosv1beta1.ClusterType) {
+	driftManagerCacheMu.Lock()
+	delete(driftManagerCache, driftManagerCacheKey{
+		clusterType:        clusterType,
+		clusterNamespace:   clusterNamespace,
+		clusterName:        clusterName,
+		startInMgmtCluster: false,
+	})
+	delete(driftManagerCache, driftManagerCacheKey{
+		clusterType:        clusterType,
+		clusterNamespace:   clusterNamespace,
+		clusterName:        clusterName,
+		startInMgmtCluster: true,
+	})
+	driftManagerCacheMu.Unlock()
+}
+
+func clearDriftManagerFingerprintCache() {
+	driftManagerCacheMu.Lock()
+	clear(driftManagerCache)
+	driftManagerCacheMu.Unlock()
+}
+
 func deployDriftDetectionManagerInCluster(ctx context.Context, c client.Client,
 	clusterNamespace, clusterName, applicant, featureID string,
 	clusterType libsveltosv1beta1.ClusterType, isPullMode, startInMgmtCluster bool,
@@ -136,6 +222,49 @@ func deployDriftDetectionManagerInCluster(ctx context.Context, c client.Client,
 		return err
 	}
 
+	var (
+		shardKey    string
+		fpKey       driftManagerCacheKey
+		fingerprint [32]byte
+		useFPCache  bool
+	)
+	if !isPullMode {
+		grouped := startInMgmtCluster && isDriftDetectionGroupingEnabled()
+		if grouped {
+			shardKey, err = getClusterShardKey(ctx, c, clusterNamespace, clusterName, clusterType)
+			if err != nil {
+				return err
+			}
+		}
+		var targetIdentity [32]byte
+		if !startInMgmtCluster {
+			cacheMgr := clustercache.GetManager()
+			if remoteCfg, cfgErr := cacheMgr.GetKubernetesRestConfig(ctx, getKubeconfigSecretClient(),
+				clusterNamespace, clusterName, "", "", clusterType, logger); cfgErr == nil {
+				if entry, entryErr := k8scache.Default().Get(remoteCfg); entryErr == nil {
+					targetIdentity = entry.Identity
+					useFPCache = true
+				}
+			}
+		} else {
+			useFPCache = true
+		}
+		if useFPCache {
+			fpKey = driftManagerCacheKey{
+				clusterType:        clusterType,
+				clusterNamespace:   clusterNamespace,
+				clusterName:        clusterName,
+				startInMgmtCluster: startInMgmtCluster,
+			}
+			fingerprint = computeDriftManagerFingerprint(startInMgmtCluster, grouped, shardKey,
+				getSveltosNamespace(), getDriftDetectionRegistry(), watchNamespaces, patches, targetIdentity)
+			if isDriftManagerFingerprintFresh(fpKey, fingerprint) {
+				logger.V(logs.LogDebug).Info("drift-detection-manager already up to date; skipping redundant apply")
+				return nil
+			}
+		}
+	}
+
 	err = deployDriftDetectionCRDs(ctx, clusterNamespace, clusterName, applicant, featureID, clusterType,
 		isPullMode, startInMgmtCluster, logger)
 	if err != nil {
@@ -147,15 +276,16 @@ func deployDriftDetectionManagerInCluster(ctx context.Context, c client.Client,
 	if startInMgmtCluster && !isPullMode {
 		restConfig := getManagementClusterConfig()
 		if isDriftDetectionGroupingEnabled() {
-			shardKey, err := getClusterShardKey(ctx, c, clusterNamespace, clusterName, clusterType)
-			if err != nil {
-				return err
-			}
-			return deployDriftDetectionManagerInGroup(ctx, c, restConfig, clusterNamespace, clusterName,
+			err = deployDriftDetectionManagerInGroup(ctx, c, restConfig, clusterNamespace, clusterName,
 				"do-not-send-updates", clusterType, shardKey, watchNamespaces, patches, logger)
+		} else {
+			err = deployDriftDetectionManagerOfCluster(ctx, c, restConfig, clusterNamespace, clusterName,
+				"do-not-send-updates", clusterType, patches, watchNamespaces, logger)
 		}
-		return deployDriftDetectionManagerOfCluster(ctx, c, restConfig, clusterNamespace, clusterName,
-			"do-not-send-updates", clusterType, patches, watchNamespaces, logger)
+		if err == nil && useFPCache {
+			recordDriftManagerFingerprint(fpKey, fingerprint)
+		}
+		return err
 	}
 
 	if !isPullMode && len(watchNamespaces) > 0 {
@@ -164,8 +294,12 @@ func deployDriftDetectionManagerInCluster(ctx context.Context, c client.Client,
 			agentWatchNamespacesAnnotation))
 	}
 
-	return deployDriftDetectionManagerInManagedCluster(ctx, clusterNamespace, clusterName,
+	err = deployDriftDetectionManagerInManagedCluster(ctx, clusterNamespace, clusterName,
 		applicant, featureID, "do-not-send-updates", clusterType, patches, watchNamespaces, logger)
+	if err == nil && useFPCache {
+		recordDriftManagerFingerprint(fpKey, fingerprint)
+	}
+	return err
 }
 
 // getDriftDetectionManagerPatches returns the patches to apply to the drift-detection-manager of

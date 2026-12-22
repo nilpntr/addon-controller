@@ -2521,6 +2521,11 @@ func upgradeRelease(ctx context.Context, clusterSummary *configv1beta1.ClusterSu
 
 	patches = append(patches, driftExclusionPatches...)
 
+	if !getForceValue(requestedChart.Options) &&
+		getPrevReleaseApplyMethod(ctx) == string(releasev1.ApplyMethodServerSideApply) {
+
+		defer enableFastSSAUpgrade(actionConfig)()
+	}
 	upgradeClient := getHelmUpgradeClient(requestedChart, actionConfig, registryOptions, patches)
 
 	if needsProvenanceVerification(requestedChart) {
@@ -3197,12 +3202,34 @@ func newRegistryClientWithTLS(certFile, keyFile, caFile string, insecureSkipTLSv
 type contextKeyActionConfig struct{}
 
 type cachedActionConfig struct {
-	mu                sync.Mutex
-	namespace         string
-	kubeconfig        string
-	enableClientCache bool
-	registryOptions   *registryClientOptions
-	cfg               *action.Configuration
+	mu                     sync.Mutex
+	namespace              string
+	kubeconfig             string
+	enableClientCache      bool
+	registryOptions        *registryClientOptions
+	cfg                    *action.Configuration
+	prevReleaseApplyMethod string
+}
+
+func recordPrevReleaseApplyMethod(ctx context.Context, applyMethod string) {
+	if applyMethod == "" {
+		return
+	}
+	if cached, ok := ctx.Value(contextKeyActionConfig{}).(*cachedActionConfig); ok && cached != nil {
+		cached.mu.Lock()
+		cached.prevReleaseApplyMethod = applyMethod
+		cached.mu.Unlock()
+	}
+}
+
+func getPrevReleaseApplyMethod(ctx context.Context) string {
+	if cached, ok := ctx.Value(contextKeyActionConfig{}).(*cachedActionConfig); ok && cached != nil {
+		cached.mu.Lock()
+		m := cached.prevReleaseApplyMethod
+		cached.mu.Unlock()
+		return m
+	}
+	return ""
 }
 
 func withLazyActionConfig(ctx context.Context, namespace, kubeconfig string, enableClientCache bool,
@@ -3259,6 +3286,9 @@ func actionConfigInit(ctx context.Context, namespace, kubeconfig string, registr
 	if err != nil {
 		return nil, err
 	}
+	if restCfg := restConfigFromContext(ctx); restCfg != nil {
+		wrapActionConfigFast(actionConfig, restCfg)
+	}
 
 	registryClient, err := getRegistryClient(namespace, registryOptions, enableClientCache)
 	if err != nil {
@@ -3295,12 +3325,19 @@ func getCurrentRelease(ctx context.Context, releaseName, releaseNamespace, kubec
 		if entry, err := k8scache.Default().Get(restCfg); err == nil {
 			rel, _, handled, fastErr := getLatestHelmReleaseBySecret(ctx, entry, releaseNamespace, releaseName)
 			if handled {
+				if rel != nil {
+					recordPrevReleaseApplyMethod(ctx, rel.ApplyMethod)
+				}
 				return rel, fastErr
 			}
 		}
 	}
 
-	return getCurrentReleaseViaHelm(ctx, releaseName, releaseNamespace, kubeconfig, registryOptions, enableClientCache)
+	rel, err := getCurrentReleaseViaHelm(ctx, releaseName, releaseNamespace, kubeconfig, registryOptions, enableClientCache)
+	if rel != nil {
+		recordPrevReleaseApplyMethod(ctx, rel.ApplyMethod)
+	}
+	return rel, err
 }
 
 func getCurrentReleaseViaHelm(ctx context.Context, releaseName, releaseNamespace, kubeconfig string,

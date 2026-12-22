@@ -276,6 +276,10 @@ var (
 	DeployDriftDetectionManagerInManagedCluster      = deployDriftDetectionManagerInManagedCluster
 	UpdateDeployedGroupVersionKind                   = updateDeployedGroupVersionKind
 	MergePrevDeployedGVKs                            = mergePrevDeployedGVKs
+	ClearDriftManagerFingerprintCache                = clearDriftManagerFingerprintCache
+	WrapActionConfigFast                             = wrapActionConfigFast
+	EnableFastSSAUpgrade                             = enableFastSSAUpgrade
+	SplitSameKindWaves                               = splitSameKindWaves
 	DeployDriftDetectionManagerInManagementCluster   = deployDriftDetectionManagerInManagementCluster
 	GetDriftDetectionManagerLabels                   = getDriftDetectionManagerLabels
 	RemoveDriftDetectionManagerFromManagementCluster = removeDriftDetectionManagerFromManagementCluster

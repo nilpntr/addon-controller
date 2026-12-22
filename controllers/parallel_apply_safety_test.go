@@ -137,19 +137,19 @@ data:
 	})
 
 	It("merges previously deployed GVKs from live updates and ClusterConfiguration when cached GVKs are empty", func() {
-		cmGVK := schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"}
-		deployGVK := schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"}
-		secretGVK := schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Secret"}
+		cmGVK := schema.GroupVersionKind{Group: "", Version: testV1APIVersion, Kind: testKindConfigMap}
+		deployGVK := schema.GroupVersionKind{Group: testAppsGroup, Version: testV1APIVersion, Kind: testKindDeployment}
+		secretGVK := schema.GroupVersionKind{Group: "", Version: testV1APIVersion, Kind: testKindSecret}
 
 		merged := controllers.MergePrevDeployedGVKs(
 			nil,
 			[]schema.GroupVersionKind{cmGVK},
 			[]configv1beta1.DeployedResource{
-				{Group: "", Version: "v1", Kind: "Secret", Name: "s1"},
+				{Group: "", Version: testV1APIVersion, Kind: testKindSecret, Name: "s1"},
 			},
 			[]configv1beta1.DeployedResource{
-				{Group: "", Version: "v1", Kind: "ConfigMap", Name: "c1"},
-				{Group: "apps", Version: "v1", Kind: "Deployment", Name: "d1"},
+				{Group: "", Version: testV1APIVersion, Kind: testKindConfigMap, Name: "c1"},
+				{Group: testAppsGroup, Version: testV1APIVersion, Kind: testKindDeployment, Name: "d1"},
 			},
 		)
 		Expect(merged).To(ConsistOf(cmGVK, secretGVK, deployGVK))

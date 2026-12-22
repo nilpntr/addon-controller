@@ -67,8 +67,9 @@ const (
 	defaultHTTPTimeout = 5 * time.Minute
 	knownNamespaceTTL  = 60 * time.Second
 	maxKnownNamespaces = 512
-	maxAppliedStates   = 4096
-	remoteHTTP2Shards  = 4
+	maxAppliedStates    = 4096
+	remoteHTTP2Shards   = 4
+	helmCapabilitiesTTL = 5 * time.Minute
 )
 
 // Entry holds reusable Kubernetes clients and cached discovery state for one rest.Config identity.
@@ -105,6 +106,10 @@ type Entry struct {
 	appliedMu        sync.RWMutex
 	appliedStates    map[AppliedObjectKey]AppliedObjectState
 	appliedCooldowns map[AppliedObjectKey]time.Time
+
+	helmCapsMu  sync.RWMutex
+	helmCaps    any
+	helmCapsExp time.Time
 }
 
 // closeIdle closes idle network connections when an entry that owns a private
@@ -175,6 +180,44 @@ func (e *Entry) clearMappingCache() {
 	e.mappingGen++
 	clear(e.mappings)
 	e.mappingMu.Unlock()
+	e.ClearHelmCapabilities()
+}
+
+// GetHelmCapabilities returns the cached Helm Capabilities object if present and unexpired.
+func (e *Entry) GetHelmCapabilities() any {
+	if e == nil {
+		return nil
+	}
+	e.helmCapsMu.RLock()
+	v := e.helmCaps
+	exp := e.helmCapsExp
+	e.helmCapsMu.RUnlock()
+	if v == nil || time.Now().After(exp) {
+		return nil
+	}
+	return v
+}
+
+// SetHelmCapabilities caches a Helm Capabilities object on this Entry for helmCapabilitiesTTL.
+func (e *Entry) SetHelmCapabilities(v any) {
+	if e == nil {
+		return
+	}
+	e.helmCapsMu.Lock()
+	e.helmCaps = v
+	e.helmCapsExp = time.Now().Add(helmCapabilitiesTTL)
+	e.helmCapsMu.Unlock()
+}
+
+// ClearHelmCapabilities invalidates any cached Helm Capabilities on this Entry.
+func (e *Entry) ClearHelmCapabilities() {
+	if e == nil {
+		return
+	}
+	e.helmCapsMu.Lock()
+	e.helmCaps = nil
+	e.helmCapsExp = time.Time{}
+	e.helmCapsMu.Unlock()
 }
 
 // resettableEntryMapper wraps Entry.Mapper so external callers (such as Helm's CRD
