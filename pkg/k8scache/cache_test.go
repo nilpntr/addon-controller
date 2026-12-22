@@ -349,12 +349,11 @@ func TestShardedHTTP2TokenRotationAndAuthEviction(t *testing.T) {
 		t.Fatal("expected stable Entry.ClusterKey across bearer token rotation on the same cluster")
 	}
 
-	// Warm applied state, known namespaces, and Helm capabilities must survive bearer-token rotation
+	// Warm applied state and known namespaces must survive bearer-token rotation
 	// on the same cluster while remaining isolated across different impersonation identities.
 	ak := k8scache.AppliedObjectKey{GVK: schema.GroupVersionKind{Version: "v1", Kind: "Secret"}, Namespace: "default", Name: "sec1"}
 	e1.SetAppliedState(ak, k8scache.AppliedObjectState{ResourceVersion: "42", PolicyHash: "h1"})
 	e1.MarkNamespaceKnown("default")
-	e1.SetHelmCapabilities("cached-caps")
 
 	st, ok := e2.GetAppliedState(ak)
 	if !ok || st.ResourceVersion != "42" {
@@ -362,9 +361,6 @@ func TestShardedHTTP2TokenRotationAndAuthEviction(t *testing.T) {
 	}
 	if !e2.IsNamespaceKnown("default") {
 		t.Fatal("expected knownNS to survive bearer token rotation")
-	}
-	if e2.GetHelmCapabilities() != "cached-caps" {
-		t.Fatalf("expected helmCaps to survive bearer token rotation, got %v", e2.GetHelmCapabilities())
 	}
 
 	cfgTenant := rest.CopyConfig(cfg2)

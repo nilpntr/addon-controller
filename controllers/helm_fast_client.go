@@ -22,14 +22,10 @@ import (
 	"sync/atomic"
 
 	"helm.sh/helm/v4/pkg/action"
-	chartcommon "helm.sh/helm/v4/pkg/chart/common"
 	"helm.sh/helm/v4/pkg/kube"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/cli-runtime/pkg/resource"
-	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/rest"
-
-	"github.com/projectsveltos/addon-controller/pkg/k8scache"
 )
 
 const (
@@ -37,39 +33,17 @@ const (
 	defaultWaveSliceCap  = 4
 )
 
-// wrapActionConfigFast attaches a parallel wave-applying kube.Interface wrapper
+// wrapActionConfigFast attaches a parallel SSA upgrade kube.Interface wrapper
 // to actionConfig when operating against a cached rest.Config. Capabilities are
-// populated lazily via populateCachedHelmCapabilities only for install/upgrade
-// actions (coalesced via singleflight) so read-only/uninstall calls never pay
-// /version or discovery overhead.
+// deliberately left nil so Helm refreshes them after installing CRDs and charts
+// gating objects on .Capabilities.APIVersions.Has always see newly added CRDs.
 func wrapActionConfigFast(actionConfig *action.Configuration, restCfg *rest.Config) {
 	if actionConfig == nil || restCfg == nil {
 		return
 	}
 	if kc, ok := actionConfig.KubeClient.(*kube.Client); ok {
-		actionConfig.KubeClient = &fastHelmKubeClient{
-			Client:  kc,
-			restCfg: restCfg,
-		}
+		actionConfig.KubeClient = &fastHelmKubeClient{Client: kc}
 	}
-}
-
-// ensureCachedHelmCapabilities seeds actionConfig.Capabilities from k8scache.Entry
-// (coalesced via singleflight across concurrent workers on the same cluster) so
-// Helm's getCapabilities() skips dc.Invalidate() + /version + /api + /apis.
-func ensureCachedHelmCapabilities(actionConfig *action.Configuration) {
-	if actionConfig == nil || actionConfig.Capabilities != nil {
-		return
-	}
-	fk, ok := actionConfig.KubeClient.(*fastHelmKubeClient)
-	if !ok || fk.restCfg == nil {
-		return
-	}
-	entry, err := k8scache.Default().Get(fk.restCfg)
-	if err != nil || entry == nil {
-		return
-	}
-	populateCachedHelmCapabilities(actionConfig, entry)
 }
 
 // enableFastSSAUpgrade enables fast parallel SSA updates on actionConfig's
@@ -89,49 +63,13 @@ func enableFastSSAUpgrade(actionConfig *action.Configuration) func() {
 	}
 }
 
-// populateCachedHelmCapabilities seeds actionConfig.Capabilities from k8scache.Entry so
-// Helm's actionConfig.getCapabilities() skips dc.Invalidate() + /version + /api + /apis
-// on every install/upgrade.
-func populateCachedHelmCapabilities(actionConfig *action.Configuration, entry *k8scache.Entry) {
-	if actionConfig.Capabilities != nil || entry == nil {
-		return
-	}
-	raw := entry.GetOrComputeHelmCapabilities(func() any {
-		dc := entry.CachedDiscovery
-		if dc == nil {
-			return nil
-		}
-		kubeVersion, err := dc.ServerVersion()
-		if err != nil {
-			return nil
-		}
-		apiVersions, err := action.GetVersionSet(dc)
-		if err != nil && !discovery.IsGroupDiscoveryFailedError(err) {
-			return nil
-		}
-		return &chartcommon.Capabilities{
-			APIVersions: apiVersions,
-			KubeVersion: chartcommon.KubeVersion{
-				Version: kubeVersion.GitVersion,
-				Major:   kubeVersion.Major,
-				Minor:   kubeVersion.Minor,
-			},
-			HelmVersion: chartcommon.DefaultCapabilities.HelmVersion,
-		}
-	})
-	if cached, ok := raw.(*chartcommon.Capabilities); ok && cached != nil {
-		actionConfig.Capabilities = cached.Copy()
-	}
-}
-
 // fastHelmKubeClient wraps Helm's *kube.Client to:
 //   - skip the redundant /version ping in IsReachable (real API calls surface unreachability immediately),
 //   - skip the ~1.6MB client-side OpenAPI schema download in Build (server-side Strict SSA validates on apply),
-//   - apply consecutive same-kind resource waves concurrently (preserving Helm's exact kind install order),
-//   - skip per-object pre-GETs during steady-state SSA upgrades when no resources are being deleted.
+//   - skip per-object pre-GETs and apply consecutive same-kind resource waves concurrently during
+//     steady-state SSA upgrades when no resources are being deleted.
 type fastHelmKubeClient struct {
 	*kube.Client
-	restCfg       *rest.Config
 	fastSSAUpdate atomic.Bool
 }
 
@@ -141,22 +79,6 @@ func (f *fastHelmKubeClient) IsReachable() error {
 
 func (f *fastHelmKubeClient) Build(reader io.Reader, _ bool) (kube.ResourceList, error) {
 	return f.Client.Build(reader, false)
-}
-
-func (f *fastHelmKubeClient) Create(resources kube.ResourceList, options ...kube.ClientCreateOption) (*kube.Result, error) {
-	if len(resources) <= 1 {
-		return f.Client.Create(resources, options...)
-	}
-
-	created := make(kube.ResourceList, 0, len(resources))
-	for _, wave := range splitSameKindWaves(resources) {
-		waveCreated, err := f.applyWaveParallel(wave, options...)
-		created = append(created, waveCreated...)
-		if err != nil {
-			return &kube.Result{Created: created}, err
-		}
-	}
-	return &kube.Result{Created: created}, nil
 }
 
 func (f *fastHelmKubeClient) Update(originals, targets kube.ResourceList, options ...kube.ClientUpdateOption) (*kube.Result, error) {
@@ -193,7 +115,7 @@ func (f *fastHelmKubeClient) Update(originals, targets kube.ResourceList, option
 
 func (f *fastHelmKubeClient) applyWaveParallel(wave kube.ResourceList, options ...kube.ClientCreateOption) (kube.ResourceList, error) {
 	if len(wave) == 1 {
-		if _, err := f.Client.Create(wave, options...); err != nil {
+		if _, err := f.Create(wave, options...); err != nil {
 			return nil, err
 		}
 		return wave, nil
@@ -208,7 +130,7 @@ func (f *fastHelmKubeClient) applyWaveParallel(wave kube.ResourceList, options .
 		go func(idx int, item *resource.Info) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			_, errs[idx] = f.Client.Create(kube.ResourceList{item}, options...)
+			_, errs[idx] = f.Create(kube.ResourceList{item}, options...)
 		}(i, info)
 	}
 	wg.Wait()

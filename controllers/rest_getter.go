@@ -94,9 +94,9 @@ func (r *restConfigGetter) newDiscoveryClient() (discovery.CachedDiscoveryInterf
 }
 
 // helmDiscoveryClient wraps the shared k8scache discovery client so Helm's
-// Invalidate() calls route through Entry.ResetDiscovery() (throttled and
-// keeping Helm Capabilities synchronized) instead of unconditionally wiping
-// the shared discovery cache for concurrent workers.
+// Invalidate() calls immediately reset both discovery and the Entry's RESTMapping
+// cache (without the 2s NoMatch throttle) so newly installed CRDs are visible to
+// .Capabilities.APIVersions.Has right after CRD installation.
 type helmDiscoveryClient struct {
 	discovery.CachedDiscoveryInterface
 	entry *k8scache.Entry
@@ -104,7 +104,7 @@ type helmDiscoveryClient struct {
 
 func (h *helmDiscoveryClient) Invalidate() {
 	if h.entry != nil {
-		h.entry.ResetDiscovery()
+		h.entry.ForceResetDiscovery()
 		return
 	}
 	h.CachedDiscoveryInterface.Invalidate()

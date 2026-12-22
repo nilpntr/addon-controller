@@ -67,9 +67,8 @@ const (
 	defaultHTTPTimeout = 5 * time.Minute
 	knownNamespaceTTL  = 60 * time.Second
 	maxKnownNamespaces = 512
-	maxAppliedStates    = 4096
-	remoteHTTP2Shards   = 4
-	helmCapabilitiesTTL = 5 * time.Minute
+	maxAppliedStates   = 4096
+	remoteHTTP2Shards  = 4
 )
 
 // Entry holds reusable Kubernetes clients and cached discovery state for one rest.Config identity.
@@ -114,11 +113,6 @@ type entryStateBucket struct {
 	appliedMu        sync.RWMutex
 	appliedStates    map[AppliedObjectKey]AppliedObjectState
 	appliedCooldowns map[AppliedObjectKey]time.Time
-
-	helmCapsMu  sync.RWMutex
-	helmCaps    any
-	helmCapsExp time.Time
-	helmCapsSF  singleflight.Group
 }
 
 func (e *Entry) stateBucket() *entryStateBucket {
@@ -204,70 +198,6 @@ func (e *Entry) clearMappingCache() {
 	e.mappingGen++
 	clear(e.mappings)
 	e.mappingMu.Unlock()
-	e.ClearHelmCapabilities()
-}
-
-// GetHelmCapabilities returns the cached Helm Capabilities object if present and unexpired.
-func (e *Entry) GetHelmCapabilities() any {
-	b := e.stateBucket()
-	if b == nil {
-		return nil
-	}
-	b.helmCapsMu.RLock()
-	v := b.helmCaps
-	exp := b.helmCapsExp
-	b.helmCapsMu.RUnlock()
-	if v == nil || time.Now().After(exp) {
-		return nil
-	}
-	return v
-}
-
-// GetOrComputeHelmCapabilities returns the cached Helm Capabilities or computes it once
-// across concurrent callers via singleflight.
-func (e *Entry) GetOrComputeHelmCapabilities(compute func() any) any {
-	b := e.stateBucket()
-	if b == nil {
-		return nil
-	}
-	if v := e.GetHelmCapabilities(); v != nil {
-		return v
-	}
-	res, _, _ := b.helmCapsSF.Do("caps", func() (any, error) {
-		if v := e.GetHelmCapabilities(); v != nil {
-			return v, nil
-		}
-		v := compute()
-		if v != nil {
-			e.SetHelmCapabilities(v)
-		}
-		return v, nil
-	})
-	return res
-}
-
-// SetHelmCapabilities caches a Helm Capabilities object on this Entry for helmCapabilitiesTTL.
-func (e *Entry) SetHelmCapabilities(v any) {
-	b := e.stateBucket()
-	if b == nil {
-		return
-	}
-	b.helmCapsMu.Lock()
-	b.helmCaps = v
-	b.helmCapsExp = time.Now().Add(helmCapabilitiesTTL)
-	b.helmCapsMu.Unlock()
-}
-
-// ClearHelmCapabilities invalidates any cached Helm Capabilities on this Entry.
-func (e *Entry) ClearHelmCapabilities() {
-	b := e.stateBucket()
-	if b == nil {
-		return
-	}
-	b.helmCapsMu.Lock()
-	b.helmCaps = nil
-	b.helmCapsExp = time.Time{}
-	b.helmCapsMu.Unlock()
 }
 
 // resettableEntryMapper wraps Entry.Mapper so external callers (such as Helm's CRD

@@ -85,8 +85,8 @@ const (
 	// allowing pushModeUndeployResources to use the fast ClusterConfiguration-backed undeploy.
 	directUndeployAllowedOption = "directUndeployAllowed"
 
-	deploymentTypeAnnotation     = "projectsveltos.io/deploymenttype"
-	subresourcesAnnotation       = "projectsveltos.io/subresources"
+	deploymentTypeAnnotation      = "projectsveltos.io/deploymenttype"
+	subresourcesAnnotation        = "projectsveltos.io/subresources"
 	pathAnnotation                = "path"
 	customResourceDefinitionKind  = "CustomResourceDefinition"
 	optimisticSSAConflictCooldown = 5 * time.Minute

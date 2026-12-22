@@ -5664,7 +5664,6 @@ func getHelmInstallClient(ctx context.Context, requestedChart *configv1beta1.Hel
 		return nil, err
 	}
 
-	ensureCachedHelmCapabilities(actionConfig)
 	installClient := action.NewInstall(actionConfig)
 	installClient.ReleaseName = requestedChart.ReleaseName
 	installClient.Namespace = requestedChart.ReleaseNamespace
@@ -5722,7 +5721,6 @@ func getHelmInstallClient(ctx context.Context, requestedChart *configv1beta1.Hel
 func getHelmUpgradeClient(requestedChart *configv1beta1.HelmChart, actionConfig *action.Configuration,
 	registryOptions *registryClientOptions, patches []libsveltosv1beta1.Patch) *action.Upgrade {
 
-	ensureCachedHelmCapabilities(actionConfig)
 	upgradeClient := action.NewUpgrade(actionConfig)
 	upgradeClient.Install = true
 	upgradeClient.Namespace = requestedChart.ReleaseNamespace

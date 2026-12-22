@@ -107,7 +107,7 @@ func buildDemoHelmChart(n int) *chartv2.Chart {
 	ch := &chartv2.Chart{
 		Metadata: &chartv2.Metadata{
 			Name:       "fast-demo",
-			Version:    "1.0.0",
+			Version:    outdatedCheckChartVersion,
 			APIVersion: testChartAPIV2,
 		},
 		Values: map[string]any{"v": "1"},
@@ -172,7 +172,6 @@ var _ = Describe("Performance breakthroughs verification", func() {
 			getter := controllers.NewRestConfigGetter(cfg, nsName)
 			Expect(ac.Init(getter, nsName, "secret")).To(Succeed())
 			controllers.WrapActionConfigFast(ac, cfg)
-			controllers.EnsureCachedHelmCapabilities(ac)
 			if fastUpgrade {
 				controllers.EnableFastSSAUpgrade(ac)
 			}
@@ -208,7 +207,6 @@ var _ = Describe("Performance breakthroughs verification", func() {
 		elapsed := time.Since(start)
 		Expect(err).To(BeNil())
 
-		Expect(rec.version.Load()).To(Equal(int64(0)), "expected 0 /version calls with cached Capabilities")
 		Expect(rec.openAPI.Load()).To(Equal(int64(0)), "expected 0 /openapi downloads")
 		Expect(rec.getCMs.Load()).To(Equal(int64(0)), "expected 0 per-object ConfigMap GETs during fast SSA upgrade")
 		Expect(rec.patCMs.Load()).To(Equal(int64(objCount)))
@@ -239,6 +237,72 @@ var _ = Describe("Performance breakthroughs verification", func() {
 				types.NamespacedName{Namespace: nsName, Name: fmt.Sprintf("%s-%02d", releaseName, i)}, cm)
 			Expect(apierrors.IsNotFound(getErr)).To(BeTrue(), "expected removed CM %d to be deleted", i)
 		}
+
+		// Fresh Capabilities regression check: installing a chart with a CRD in crds/ and a
+		// template gated on .Capabilities.APIVersions.Has must render the gated resource even
+		// immediately (<2s) after a prior Helm action warmed discovery on the same k8scache Entry.
+		crdGroup := "cap" + randomString() + ".example.com"
+		gatedChart := &chartv2.Chart{
+			Metadata: &chartv2.Metadata{
+				Name:       "cap-gated",
+				Version:    outdatedCheckChartVersion,
+				APIVersion: testChartAPIV2,
+			},
+			Files: []*chartcommon.File{
+				{
+					Name: "crds/widget.yaml",
+					Data: []byte(fmt.Sprintf(`apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: widgets.%s
+spec:
+  group: %s
+  scope: Cluster
+  names:
+    kind: Widget
+    listKind: WidgetList
+    plural: widgets
+    singular: widget
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        x-kubernetes-preserve-unknown-fields: true
+`, crdGroup, crdGroup)),
+				},
+			},
+			Templates: []*chartcommon.File{
+				{
+					Name: "templates/gated.yaml",
+					Data: []byte(fmt.Sprintf(`{{- if .Capabilities.APIVersions.Has "%s/v1" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-gated
+data:
+  rendered: "yes"
+{{- end }}
+`, crdGroup)),
+				},
+			},
+		}
+		capRel := "cap-" + randomString()
+		capInst := action.NewInstall(newActionCfg(false))
+		capInst.ReleaseName = capRel
+		capInst.Namespace = nsName
+		capInst.ServerSideApply = true
+		capInst.ForceConflicts = true
+		capInst.WaitStrategy = kube.HookOnlyStrategy
+		_, err = capInst.Run(gatedChart, nil)
+		Expect(err).To(BeNil())
+
+		gatedCM := &corev1.ConfigMap{}
+		Expect(testEnv.Get(context.TODO(),
+			types.NamespacedName{Namespace: nsName, Name: capRel + "-gated"}, gatedCM)).To(Succeed())
+		Expect(gatedCM.Data["rendered"]).To(Equal("yes"))
 	})
 
 	It("creates brand-new resources in 1 RTT via resourceVersion=1 SSA and leaves pre-existing conflicting objects untouched", func() {

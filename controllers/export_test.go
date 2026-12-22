@@ -278,7 +278,6 @@ var (
 	MergePrevDeployedGVKs                            = mergePrevDeployedGVKs
 	ClearDriftManagerFingerprintCache                = clearDriftManagerFingerprintCache
 	WrapActionConfigFast                             = wrapActionConfigFast
-	EnsureCachedHelmCapabilities                     = ensureCachedHelmCapabilities
 	EnableFastSSAUpgrade                             = enableFastSSAUpgrade
 	SplitSameKindWaves                               = splitSameKindWaves
 	DeployDriftDetectionManagerInManagementCluster   = deployDriftDetectionManagerInManagementCluster
