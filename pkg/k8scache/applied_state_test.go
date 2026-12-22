@@ -74,9 +74,10 @@ func TestEntryAppliedStateConcurrencyAndBounds(t *testing.T) {
 	}
 	wg.Wait()
 
-	e.appliedMu.RLock()
-	size := len(e.appliedStates)
-	e.appliedMu.RUnlock()
+	b := e.stateBucket()
+	b.appliedMu.RLock()
+	size := len(b.appliedStates)
+	b.appliedMu.RUnlock()
 	if size > maxAppliedStates {
 		t.Fatalf("appliedStates exceeded cap: %d > %d", size, maxAppliedStates)
 	}

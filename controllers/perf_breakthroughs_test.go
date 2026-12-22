@@ -172,6 +172,7 @@ var _ = Describe("Performance breakthroughs verification", func() {
 			getter := controllers.NewRestConfigGetter(cfg, nsName)
 			Expect(ac.Init(getter, nsName, "secret")).To(Succeed())
 			controllers.WrapActionConfigFast(ac, cfg)
+			controllers.EnsureCachedHelmCapabilities(ac)
 			if fastUpgrade {
 				controllers.EnableFastSSAUpgrade(ac)
 			}
@@ -356,6 +357,39 @@ var _ = Describe("Performance breakthroughs verification", func() {
 		liveOther := &corev1.ConfigMap{}
 		Expect(testEnv.Get(context.TODO(), types.NamespacedName{Namespace: nsName, Name: testExistingOtherCM}, liveOther)).To(Succeed())
 		Expect(liveOther.Data["v"]).To(Equal("untouched"), "create-only SSA must not mutate pre-existing object on 409")
+
+		// Simulated controller restart on an already-provisioned ClusterSummary (DeployedGVKs non-empty,
+		// appliedStates empty): must skip create-only SSA ("1") so it incurs 0 409s (1 GET + 1 PATCH, not 2 PATCHes).
+		restartCS := cs.DeepCopy()
+		restartCS.Status.DeployedGVKs = []libsveltosv1beta1.FeatureDeploymentInfo{
+			{
+				FeatureID:                libsveltosv1beta1.FeatureResources,
+				DeployedGroupVersionKind: []string{testKindConfigMap + "." + testV1APIVersion + "."},
+			},
+		}
+		entry.ForgetAppliedState(k8scache.AppliedObjectKey{
+			GVK:       schema.GroupVersionKind{Version: testV1APIVersion, Kind: testKindConfigMap},
+			Namespace: nsName,
+			Name:      "cold-0",
+		})
+		oneCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: "src-restart"},
+			Data: map[string]string{
+				"cm-0.yaml": fmt.Sprintf(
+					"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cold-0\n  namespace: %s\ndata:\n  v: \"2\"\n",
+					nsName,
+				),
+			},
+		}
+		rec.reset()
+		_, err = controllers.DeployContentOfConfigMap(
+			context.TODO(), false, cfg, testEnv.Client, oneCM, ref,
+			controllers.NewDeploymentContext(restartCS, nil, nil),
+			textlogger.NewLogger(textlogger.NewConfig()),
+		)
+		Expect(err).To(BeNil())
+		Expect(rec.getCMs.Load()).To(Equal(int64(1)), "expected 1 GET on post-restart warm ClusterSummary")
+		Expect(rec.patCMs.Load()).To(Equal(int64(1)), "expected 1 PATCH (no wasted 409 create-only attempt) on post-restart ClusterSummary")
 	})
 
 	It("skips redundant drift-detection-manager deploys when fingerprint is unchanged", func() {

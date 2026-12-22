@@ -242,7 +242,7 @@ func deployDriftDetectionManagerInCluster(ctx context.Context, c client.Client,
 			if remoteCfg, cfgErr := cacheMgr.GetKubernetesRestConfig(ctx, getKubeconfigSecretClient(),
 				clusterNamespace, clusterName, "", "", clusterType, logger); cfgErr == nil {
 				if entry, entryErr := k8scache.Default().Get(remoteCfg); entryErr == nil {
-					targetIdentity = entry.Identity
+					targetIdentity = entry.ClusterKey
 					useFPCache = true
 				}
 			}

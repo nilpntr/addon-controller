@@ -706,10 +706,13 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 			// Either a 1-RTT warm RV-guarded update (using the last server-confirmed RV) or a
 			// 1-RTT create-only SSA attempt (resourceVersion="1" creates with 201 if absent,
 			// or rejects untouched with 409 Conflict if any object already exists).
+			// Only attempt create-only SSA on a true cold deploy (no previously deployed GVKs
+			// for this feature) so controller restarts on already-provisioned ClusterSummaries
+			// do not incur a 409 round trip on every existing resource.
 			targetRV := ""
 			if isWarmUpdate {
 				targetRV = prev.ResourceVersion
-			} else if !hasPrev {
+			} else if !hasPrev && len(getDeployedGroupVersionKinds(clusterSummary, featureID)) == 0 {
 				targetRV = "1"
 			}
 

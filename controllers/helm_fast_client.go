@@ -37,19 +37,39 @@ const (
 	defaultWaveSliceCap  = 4
 )
 
-// wrapActionConfigFast attaches cached cluster Capabilities and a parallel wave-applying
-// kube.Interface wrapper to actionConfig when operating against a cached rest.Config.
+// wrapActionConfigFast attaches a parallel wave-applying kube.Interface wrapper
+// to actionConfig when operating against a cached rest.Config. Capabilities are
+// populated lazily via populateCachedHelmCapabilities only for install/upgrade
+// actions (coalesced via singleflight) so read-only/uninstall calls never pay
+// /version or discovery overhead.
 func wrapActionConfigFast(actionConfig *action.Configuration, restCfg *rest.Config) {
 	if actionConfig == nil || restCfg == nil {
 		return
 	}
-	entry, err := k8scache.Default().Get(restCfg)
-	if err == nil && entry != nil {
-		populateCachedHelmCapabilities(actionConfig, entry)
-	}
 	if kc, ok := actionConfig.KubeClient.(*kube.Client); ok {
-		actionConfig.KubeClient = &fastHelmKubeClient{Client: kc}
+		actionConfig.KubeClient = &fastHelmKubeClient{
+			Client:  kc,
+			restCfg: restCfg,
+		}
 	}
+}
+
+// ensureCachedHelmCapabilities seeds actionConfig.Capabilities from k8scache.Entry
+// (coalesced via singleflight across concurrent workers on the same cluster) so
+// Helm's getCapabilities() skips dc.Invalidate() + /version + /api + /apis.
+func ensureCachedHelmCapabilities(actionConfig *action.Configuration) {
+	if actionConfig == nil || actionConfig.Capabilities != nil {
+		return
+	}
+	fk, ok := actionConfig.KubeClient.(*fastHelmKubeClient)
+	if !ok || fk.restCfg == nil {
+		return
+	}
+	entry, err := k8scache.Default().Get(fk.restCfg)
+	if err != nil || entry == nil {
+		return
+	}
+	populateCachedHelmCapabilities(actionConfig, entry)
 }
 
 // enableFastSSAUpgrade enables fast parallel SSA updates on actionConfig's
@@ -76,33 +96,32 @@ func populateCachedHelmCapabilities(actionConfig *action.Configuration, entry *k
 	if actionConfig.Capabilities != nil || entry == nil {
 		return
 	}
-	if cached, ok := entry.GetHelmCapabilities().(*chartcommon.Capabilities); ok && cached != nil {
+	raw := entry.GetOrComputeHelmCapabilities(func() any {
+		dc := entry.CachedDiscovery
+		if dc == nil {
+			return nil
+		}
+		kubeVersion, err := dc.ServerVersion()
+		if err != nil {
+			return nil
+		}
+		apiVersions, err := action.GetVersionSet(dc)
+		if err != nil && !discovery.IsGroupDiscoveryFailedError(err) {
+			return nil
+		}
+		return &chartcommon.Capabilities{
+			APIVersions: apiVersions,
+			KubeVersion: chartcommon.KubeVersion{
+				Version: kubeVersion.GitVersion,
+				Major:   kubeVersion.Major,
+				Minor:   kubeVersion.Minor,
+			},
+			HelmVersion: chartcommon.DefaultCapabilities.HelmVersion,
+		}
+	})
+	if cached, ok := raw.(*chartcommon.Capabilities); ok && cached != nil {
 		actionConfig.Capabilities = cached.Copy()
-		return
 	}
-	dc := entry.CachedDiscovery
-	if dc == nil {
-		return
-	}
-	kubeVersion, err := dc.ServerVersion()
-	if err != nil {
-		return
-	}
-	apiVersions, err := action.GetVersionSet(dc)
-	if err != nil && !discovery.IsGroupDiscoveryFailedError(err) {
-		return
-	}
-	caps := &chartcommon.Capabilities{
-		APIVersions: apiVersions,
-		KubeVersion: chartcommon.KubeVersion{
-			Version: kubeVersion.GitVersion,
-			Major:   kubeVersion.Major,
-			Minor:   kubeVersion.Minor,
-		},
-		HelmVersion: chartcommon.DefaultCapabilities.HelmVersion,
-	}
-	entry.SetHelmCapabilities(caps.Copy())
-	actionConfig.Capabilities = caps
 }
 
 // fastHelmKubeClient wraps Helm's *kube.Client to:
@@ -112,6 +131,7 @@ func populateCachedHelmCapabilities(actionConfig *action.Configuration, entry *k
 //   - skip per-object pre-GETs during steady-state SSA upgrades when no resources are being deleted.
 type fastHelmKubeClient struct {
 	*kube.Client
+	restCfg       *rest.Config
 	fastSSAUpdate atomic.Bool
 }
 

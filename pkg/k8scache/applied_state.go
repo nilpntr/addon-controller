@@ -56,89 +56,95 @@ type AppliedObjectState struct {
 
 // GetAppliedState returns the last server-confirmed applied state for key on this Entry.
 func (e *Entry) GetAppliedState(key AppliedObjectKey) (AppliedObjectState, bool) {
-	if e == nil {
+	b := e.stateBucket()
+	if b == nil {
 		return AppliedObjectState{}, false
 	}
-	e.appliedMu.RLock()
-	st, ok := e.appliedStates[key]
-	e.appliedMu.RUnlock()
+	b.appliedMu.RLock()
+	st, ok := b.appliedStates[key]
+	b.appliedMu.RUnlock()
 	return st, ok
 }
 
 // HasAppliedState reports whether key has a server-confirmed applied state on this Entry.
 func (e *Entry) HasAppliedState(key AppliedObjectKey) bool {
-	if e == nil {
+	b := e.stateBucket()
+	if b == nil {
 		return false
 	}
-	e.appliedMu.RLock()
-	st, ok := e.appliedStates[key]
-	e.appliedMu.RUnlock()
+	b.appliedMu.RLock()
+	st, ok := b.appliedStates[key]
+	b.appliedMu.RUnlock()
 	return ok && st.ResourceVersion != ""
 }
 
 // SetAppliedState records the last server-confirmed applied state for key on this Entry.
 func (e *Entry) SetAppliedState(key AppliedObjectKey, state AppliedObjectState) {
-	if e == nil || state.ResourceVersion == "" {
+	b := e.stateBucket()
+	if b == nil || state.ResourceVersion == "" {
 		return
 	}
-	e.appliedMu.Lock()
-	if e.appliedStates == nil {
-		e.appliedStates = make(map[AppliedObjectKey]AppliedObjectState)
+	b.appliedMu.Lock()
+	if b.appliedStates == nil {
+		b.appliedStates = make(map[AppliedObjectKey]AppliedObjectState)
 	}
-	if len(e.appliedStates) >= maxAppliedStates {
-		clear(e.appliedStates)
+	if len(b.appliedStates) >= maxAppliedStates {
+		clear(b.appliedStates)
 	}
-	e.appliedStates[key] = state
-	e.appliedMu.Unlock()
+	b.appliedStates[key] = state
+	b.appliedMu.Unlock()
 }
 
 // ForgetAppliedState removes key from the applied-state cache (e.g. after conflict or undeploy).
 func (e *Entry) ForgetAppliedState(key AppliedObjectKey) {
-	if e == nil {
+	b := e.stateBucket()
+	if b == nil {
 		return
 	}
-	e.appliedMu.Lock()
-	delete(e.appliedStates, key)
-	e.appliedMu.Unlock()
+	b.appliedMu.Lock()
+	delete(b.appliedStates, key)
+	b.appliedMu.Unlock()
 }
 
 // RecordAppliedConflict forgets key and puts it on an optimistic-SSA cooldown so objects
 // whose ResourceVersion is frequently mutated by other controllers (e.g. Deployment status)
 // do not repeatedly pay a 409 Conflict + fallback round trip.
 func (e *Entry) RecordAppliedConflict(key AppliedObjectKey, cooldown time.Duration) {
-	if e == nil {
+	b := e.stateBucket()
+	if b == nil {
 		return
 	}
 	now := time.Now()
-	e.appliedMu.Lock()
-	delete(e.appliedStates, key)
+	b.appliedMu.Lock()
+	delete(b.appliedStates, key)
 	if cooldown > 0 {
-		if e.appliedCooldowns == nil {
-			e.appliedCooldowns = make(map[AppliedObjectKey]time.Time)
+		if b.appliedCooldowns == nil {
+			b.appliedCooldowns = make(map[AppliedObjectKey]time.Time)
 		}
-		if len(e.appliedCooldowns) >= maxAppliedStates {
-			for k, exp := range e.appliedCooldowns {
+		if len(b.appliedCooldowns) >= maxAppliedStates {
+			for k, exp := range b.appliedCooldowns {
 				if !now.Before(exp) {
-					delete(e.appliedCooldowns, k)
+					delete(b.appliedCooldowns, k)
 				}
 			}
-			if len(e.appliedCooldowns) >= maxAppliedStates {
-				clear(e.appliedCooldowns)
+			if len(b.appliedCooldowns) >= maxAppliedStates {
+				clear(b.appliedCooldowns)
 			}
 		}
-		e.appliedCooldowns[key] = now.Add(cooldown)
+		b.appliedCooldowns[key] = now.Add(cooldown)
 	}
-	e.appliedMu.Unlock()
+	b.appliedMu.Unlock()
 }
 
 // IsAppliedCoolingDown reports whether optimistic SSA is currently cooling down for key.
 func (e *Entry) IsAppliedCoolingDown(key AppliedObjectKey) bool {
-	if e == nil {
+	b := e.stateBucket()
+	if b == nil {
 		return false
 	}
-	e.appliedMu.RLock()
-	exp, ok := e.appliedCooldowns[key]
-	e.appliedMu.RUnlock()
+	b.appliedMu.RLock()
+	exp, ok := b.appliedCooldowns[key]
+	b.appliedMu.RUnlock()
 	return ok && time.Now().Before(exp)
 }
 

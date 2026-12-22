@@ -349,6 +349,34 @@ func TestShardedHTTP2TokenRotationAndAuthEviction(t *testing.T) {
 		t.Fatal("expected stable Entry.ClusterKey across bearer token rotation on the same cluster")
 	}
 
+	// Warm applied state, known namespaces, and Helm capabilities must survive bearer-token rotation
+	// on the same cluster while remaining isolated across different impersonation identities.
+	ak := k8scache.AppliedObjectKey{GVK: schema.GroupVersionKind{Version: "v1", Kind: "Secret"}, Namespace: "default", Name: "sec1"}
+	e1.SetAppliedState(ak, k8scache.AppliedObjectState{ResourceVersion: "42", PolicyHash: "h1"})
+	e1.MarkNamespaceKnown("default")
+	e1.SetHelmCapabilities("cached-caps")
+
+	st, ok := e2.GetAppliedState(ak)
+	if !ok || st.ResourceVersion != "42" {
+		t.Fatalf("expected appliedState to survive bearer token rotation, got ok=%v st=%+v", ok, st)
+	}
+	if !e2.IsNamespaceKnown("default") {
+		t.Fatal("expected knownNS to survive bearer token rotation")
+	}
+	if e2.GetHelmCapabilities() != "cached-caps" {
+		t.Fatalf("expected helmCaps to survive bearer token rotation, got %v", e2.GetHelmCapabilities())
+	}
+
+	cfgTenant := rest.CopyConfig(cfg2)
+	cfgTenant.Impersonate = rest.ImpersonationConfig{UserName: "tenant-a"}
+	eTenant, err := c.Get(cfgTenant)
+	if err != nil {
+		t.Fatalf("cache.Get(cfgTenant) failed: %v", err)
+	}
+	if _, leaked := eTenant.GetAppliedState(ak); leaked {
+		t.Fatal("expected impersonated tenant entry to have an isolated state bucket")
+	}
+
 	// Send requests across all HTTP/2 shards and verify every shard sends the rotated token.
 	for i := range 8 {
 		r2, reqErr := e2.HTTPClient.Get(srv.URL + "/api/v1/configmaps")

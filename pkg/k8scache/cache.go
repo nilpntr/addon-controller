@@ -100,6 +100,14 @@ type Entry struct {
 	ctrlMu      sync.RWMutex
 	ctrlClients map[*runtime.Scheme]client.Client
 
+	stateOnce sync.Once
+	state     *entryStateBucket
+}
+
+// entryStateBucket holds per-cluster-endpoint warm state (known namespaces,
+// optimistic SSA applied states/cooldowns, and Helm capabilities) shared across
+// bearer-token rotations so EKS/OIDC token refreshes never drop warm cache state.
+type entryStateBucket struct {
 	nsMu    sync.RWMutex
 	knownNS map[string]time.Time
 
@@ -110,6 +118,19 @@ type Entry struct {
 	helmCapsMu  sync.RWMutex
 	helmCaps    any
 	helmCapsExp time.Time
+	helmCapsSF  singleflight.Group
+}
+
+func (e *Entry) stateBucket() *entryStateBucket {
+	if e == nil {
+		return nil
+	}
+	e.stateOnce.Do(func() {
+		if e.state == nil {
+			e.state = &entryStateBucket{}
+		}
+	})
+	return e.state
 }
 
 // closeIdle closes idle network connections when an entry that owns a private
@@ -132,47 +153,50 @@ func (e *Entry) closeIdle() {
 
 // IsNamespaceKnown reports whether ns was recently confirmed to exist on this cluster.
 func (e *Entry) IsNamespaceKnown(ns string) bool {
-	if e == nil || ns == "" {
+	b := e.stateBucket()
+	if b == nil || ns == "" {
 		return false
 	}
-	e.nsMu.RLock()
-	exp, ok := e.knownNS[ns]
-	e.nsMu.RUnlock()
+	b.nsMu.RLock()
+	exp, ok := b.knownNS[ns]
+	b.nsMu.RUnlock()
 	return ok && time.Now().Before(exp)
 }
 
 // MarkNamespaceKnown records that ns exists on this cluster for knownNamespaceTTL.
 func (e *Entry) MarkNamespaceKnown(ns string) {
-	if e == nil || ns == "" {
+	b := e.stateBucket()
+	if b == nil || ns == "" {
 		return
 	}
 	now := time.Now()
-	e.nsMu.Lock()
-	if e.knownNS == nil {
-		e.knownNS = make(map[string]time.Time)
+	b.nsMu.Lock()
+	if b.knownNS == nil {
+		b.knownNS = make(map[string]time.Time)
 	}
-	if len(e.knownNS) >= maxKnownNamespaces {
-		for k, exp := range e.knownNS {
+	if len(b.knownNS) >= maxKnownNamespaces {
+		for k, exp := range b.knownNS {
 			if !now.Before(exp) {
-				delete(e.knownNS, k)
+				delete(b.knownNS, k)
 			}
 		}
-		if len(e.knownNS) >= maxKnownNamespaces {
-			clear(e.knownNS)
+		if len(b.knownNS) >= maxKnownNamespaces {
+			clear(b.knownNS)
 		}
 	}
-	e.knownNS[ns] = now.Add(knownNamespaceTTL)
-	e.nsMu.Unlock()
+	b.knownNS[ns] = now.Add(knownNamespaceTTL)
+	b.nsMu.Unlock()
 }
 
 // ForgetNamespace evicts ns from the known-namespace cache (e.g. after a 404 NotFound).
 func (e *Entry) ForgetNamespace(ns string) {
-	if e == nil || ns == "" {
+	b := e.stateBucket()
+	if b == nil || ns == "" {
 		return
 	}
-	e.nsMu.Lock()
-	delete(e.knownNS, ns)
-	e.nsMu.Unlock()
+	b.nsMu.Lock()
+	delete(b.knownNS, ns)
+	b.nsMu.Unlock()
 }
 
 func (e *Entry) clearMappingCache() {
@@ -185,39 +209,65 @@ func (e *Entry) clearMappingCache() {
 
 // GetHelmCapabilities returns the cached Helm Capabilities object if present and unexpired.
 func (e *Entry) GetHelmCapabilities() any {
-	if e == nil {
+	b := e.stateBucket()
+	if b == nil {
 		return nil
 	}
-	e.helmCapsMu.RLock()
-	v := e.helmCaps
-	exp := e.helmCapsExp
-	e.helmCapsMu.RUnlock()
+	b.helmCapsMu.RLock()
+	v := b.helmCaps
+	exp := b.helmCapsExp
+	b.helmCapsMu.RUnlock()
 	if v == nil || time.Now().After(exp) {
 		return nil
 	}
 	return v
 }
 
+// GetOrComputeHelmCapabilities returns the cached Helm Capabilities or computes it once
+// across concurrent callers via singleflight.
+func (e *Entry) GetOrComputeHelmCapabilities(compute func() any) any {
+	b := e.stateBucket()
+	if b == nil {
+		return nil
+	}
+	if v := e.GetHelmCapabilities(); v != nil {
+		return v
+	}
+	res, _, _ := b.helmCapsSF.Do("caps", func() (any, error) {
+		if v := e.GetHelmCapabilities(); v != nil {
+			return v, nil
+		}
+		v := compute()
+		if v != nil {
+			e.SetHelmCapabilities(v)
+		}
+		return v, nil
+	})
+	return res
+}
+
 // SetHelmCapabilities caches a Helm Capabilities object on this Entry for helmCapabilitiesTTL.
 func (e *Entry) SetHelmCapabilities(v any) {
-	if e == nil {
+	b := e.stateBucket()
+	if b == nil {
 		return
 	}
-	e.helmCapsMu.Lock()
-	e.helmCaps = v
-	e.helmCapsExp = time.Now().Add(helmCapabilitiesTTL)
-	e.helmCapsMu.Unlock()
+	b.helmCapsMu.Lock()
+	b.helmCaps = v
+	b.helmCapsExp = time.Now().Add(helmCapabilitiesTTL)
+	b.helmCapsMu.Unlock()
 }
 
 // ClearHelmCapabilities invalidates any cached Helm Capabilities on this Entry.
 func (e *Entry) ClearHelmCapabilities() {
-	if e == nil {
+	b := e.stateBucket()
+	if b == nil {
 		return
 	}
-	e.helmCapsMu.Lock()
-	e.helmCaps = nil
-	e.helmCapsExp = time.Time{}
-	e.helmCapsMu.Unlock()
+	b.helmCapsMu.Lock()
+	b.helmCaps = nil
+	b.helmCapsExp = time.Time{}
+	b.helmCapsMu.Unlock()
 }
 
 // resettableEntryMapper wraps Entry.Mapper so external callers (such as Helm's CRD
@@ -415,11 +465,12 @@ type cacheNode struct {
 }
 
 type Cache struct {
-	mu      sync.Mutex
-	entries map[[32]byte]*list.Element
-	lru     *list.List
-	idleTTL time.Duration
-	sf      singleflight.Group
+	mu           sync.Mutex
+	entries      map[[32]byte]*list.Element
+	stateBuckets map[[32]byte]*entryStateBucket
+	lru          *list.List
+	idleTTL      time.Duration
+	sf           singleflight.Group
 }
 
 var defaultCache = NewCache()
@@ -427,10 +478,48 @@ var defaultCache = NewCache()
 // NewCache creates an empty Cache with defaultIdleTTL eviction for rotated tokens/stale clusters.
 func NewCache() *Cache {
 	return &Cache{
-		entries: make(map[[32]byte]*list.Element),
-		lru:     list.New(),
-		idleTTL: defaultIdleTTL,
+		entries:      make(map[[32]byte]*list.Element),
+		stateBuckets: make(map[[32]byte]*entryStateBucket),
+		lru:          list.New(),
+		idleTTL:      defaultIdleTTL,
 	}
+}
+
+func (c *Cache) getOrCreateStateBucket(key [32]byte) *entryStateBucket {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if b, ok := c.stateBuckets[key]; ok {
+		return b
+	}
+	if len(c.stateBuckets) >= maxCacheEntries {
+		clear(c.stateBuckets)
+	}
+	b := &entryStateBucket{}
+	c.stateBuckets[key] = b
+	return b
+}
+
+// stateBucketKey hashes endpoint + non-rotating identity fields (omitting BearerToken and
+// BearerTokenFile) so warm state survives short-lived token rotations on the same cluster
+// while staying isolated across different clusters, tenants/impersonations, or test configs.
+func stateBucketKey(cfg *rest.Config) [32]byte {
+	if cfg == nil {
+		return [32]byte{}
+	}
+	w := newHashWriter()
+	ep := ClusterEndpointKey(cfg)
+	w.writeBytes(ep[:])
+	w.writeStr(cfg.Username)
+	w.writeStr(cfg.CertFile)
+	w.writeBytes(cfg.CertData)
+	w.writeStr(cfg.Impersonate.UserName)
+	w.writeStr(cfg.Impersonate.UID)
+	w.writeUint64(uint64(len(cfg.Impersonate.Groups)))
+	for _, g := range cfg.Impersonate.Groups {
+		w.writeStr(g)
+	}
+	w.writeStr(cfg.UserAgent)
+	return w.sum()
 }
 
 // SetIdleTTL overrides the idle expiration duration for cached entries (<=0 disables TTL eviction).
@@ -710,6 +799,7 @@ func (c *Cache) Get(cfg *rest.Config) (*Entry, error) {
 		if buildErr != nil {
 			return nil, buildErr
 		}
+		entry.state = c.getOrCreateStateBucket(stateBucketKey(cfg))
 		entryRef.Store(entry)
 
 		now = time.Now()
@@ -800,6 +890,7 @@ func (c *Cache) Clear() {
 		oldEntries = append(oldEntries, elem.Value.(*cacheNode).entry)
 	}
 	c.entries = make(map[[32]byte]*list.Element)
+	c.stateBuckets = make(map[[32]byte]*entryStateBucket)
 	c.lru.Init()
 	c.mu.Unlock()
 	for _, e := range oldEntries {
@@ -1124,6 +1215,7 @@ func buildEntry(src *rest.Config, onUnauthorized func(), allowSharding bool) (*E
 		ownsTransport:   false,
 		mappings:        make(map[schema.GroupVersionKind]*meta.RESTMapping),
 		ctrlClients:     make(map[*runtime.Scheme]client.Client),
+		state:           &entryStateBucket{},
 	}, nil
 }
 
